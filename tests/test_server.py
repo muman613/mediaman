@@ -1,19 +1,24 @@
 """Exercise MediaMan administration and HTTP access using temporary storage."""
 
+import csv
 import hashlib
-from io import BytesIO
+import http.client
+from io import BytesIO, StringIO
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 from contextlib import closing
+from datetime import datetime
+from email.message import Message
 from uuid import uuid4
 
 import psycopg2
 import pytest
 from click.testing import CliRunner
 
+from mediaman import audit
 from mediaman.api import create_app
 from mediaman.cli import _commands
 from mediaman.store import Store
@@ -26,6 +31,8 @@ def sqlite_backend(monkeypatch):
     """Keep tests independent of the operator's database configuration."""
     monkeypatch.setenv("MEDIAMAN_BACKEND", "sqlite")
     monkeypatch.delenv("MEDIAMAN_DATABASE_URL", raising=False)
+    monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MEDIAMAN_URL", raising=False)
 
 
 @pytest.fixture
@@ -68,11 +75,15 @@ def _bearer(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _web_login(client, token):
+def _login_csrf(client):
+    """Read the form token for a new login attempt."""
     client.get("/login")
     with client.session_transaction() as session:
-        csrf = session["csrf"]
-    response = client.post("/login", data={"csrf": csrf, "token": token})
+        return session["csrf"]
+
+
+def _web_login(client, token):
+    response = client.post("/login", data={"csrf": _login_csrf(client), "token": token})
     assert response.status_code == 303
     with client.session_transaction() as session:
         return session["csrf"]
@@ -168,6 +179,63 @@ def test_web_permissions(tmp_path, backend):
     assert reader.get(media).status_code == 401
     assert operator.post("/users/bob/delete", data={"csrf": csrf}).status_code == 303
     assert "bob" not in store.directory()["users"]
+
+
+def test_user_access(tmp_path, backend):
+    """Only the administrator can suspend and restore a reader's existing access."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_user("alice")
+    store.create_user("bob")
+    store.create_profile("editors")
+    store.assign("alice", "editors")
+    store.allow("library", "editors", upload=True, manage=True)
+    token = store.issue_token("alice")
+    digest = hashlib.sha256(token.encode()).digest()
+    resource_id = store.import_media("library", "draft.txt", BytesIO(b"private"), "alice")
+    app = create_app(store, admin_key="test-admin")
+    admin, reader, other = app.test_client(), app.test_client(), app.test_client()
+    admin_csrf = _web_login(admin, "test-admin")
+    _web_login(reader, token)
+    other_csrf = _web_login(other, store.issue_token("bob"))
+    access = "/users/alice/access"
+    media = f"/media/{resource_id}"
+    api = "/v1/containers/library/resources"
+    headers = _bearer(token)
+    assert reader.get(media).data == b"private"
+    assert b"Disable access" in admin.get("/users").data
+    assert admin.post(access, data={"action": "disable"}).status_code == 403
+    assert admin.post(access, data={"csrf": admin_csrf, "action": "disable"}).status_code == 303
+    assert other.post(access, data={"csrf": other_csrf, "action": "enable"}).status_code == 403
+    page = admin.get("/users").data
+    assert b"Disabled" in page and b"Enable access" in page
+    assert reader.get(media).status_code == 401
+    login = reader.post("/login", data={"csrf": _login_csrf(reader), "token": token})
+    assert login.status_code == 200
+    assert reader.get("/").status_code == 302
+    assert reader.get("/v1/catalog", headers=headers).status_code == 401
+    assert reader.get(f"{api}/{resource_id}", headers=headers).status_code == 401
+    assert reader.post(api, headers=headers).status_code == 401
+    assert store.container_access(digest) == {}
+    with pytest.raises(PermissionError):
+        store.user_upload("library", "new.txt", BytesIO(b"new"), digest)
+    with pytest.raises(PermissionError):
+        store.delete_resource(resource_id, digest=digest)
+    assert json.loads(_run(tmp_path, "list-users"))["alice"] == {
+        "active": True, "disabled": True, "creator": True, "profiles": ["editors"],
+    }
+    assert admin.post(access, data={"csrf": admin_csrf, "action": "enable"}).status_code == 303
+    _web_login(reader, token)
+    assert reader.get(media).data == b"private"
+    assert reader.get(api, headers=headers).json["resources"][0]["creator"] == "alice"
+    assert store.container_access(digest)["library"]["can_manage"]
+    changes = [
+        entry for entry in store.transactions() if entry["action"] in ("disable_user", "enable_user")
+    ]
+    assert [entry["action"] for entry in changes] == ["enable_user", "disable_user"]
+    for entry in changes:
+        assert entry["actor_kind"] == "admin"
+        assert entry["details"] == {"username": "alice"}
 
 
 def test_resource_management(tmp_path, backend):
@@ -391,6 +459,279 @@ def test_web_upload_and_delete(tmp_path, backend):
         assert db.execute("SELECT count(*) FROM resource_descriptions").fetchone()[0] == 0
 
 
+def test_transaction_history(tmp_path, backend):
+    """Preserve the actual actor, previous values and copy lineage after deletion."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create("archive")
+    store.create_user("alice")
+    store.create_user("editor")
+    store.create_profile("staff")
+    store.assign("editor", "staff")
+    store.allow("library", "staff", manage=True)
+    store.allow("archive", "staff", upload=True)
+    token = store.issue_token("editor")
+    app = create_app(store, admin_key="test-admin")
+    admin = app.test_client()
+    csrf = _web_login(admin, "test-admin")
+    response = admin.post("/resources", data={
+        "csrf": csrf, "creator": "alice", "container": "library",
+        "description": "Draft", "file": (BytesIO(b"notes"), "draft.txt"),
+    })
+    resource_id = response.location.rsplit("/", 1)[-1]
+    editor = app.test_client()
+    csrf = _web_login(editor, token)
+    assert editor.get("/transactions").status_code == 403
+    assert b"Transactions" not in editor.get("/").data
+    assert editor.post(response.location + "/rename", data={
+        "csrf": csrf, "filename": "../invalid.txt",
+    }).status_code == 400
+    assert editor.post(response.location + "/rename", data={
+        "csrf": csrf, "filename": "final.txt",
+    }).status_code == 303
+    assert editor.post(response.location + "/description", data={
+        "csrf": csrf, "description": "Final <script>",
+    }).status_code == 303
+    assert editor.get(f"/media/{resource_id}?download=1").data == b"notes"
+    copy = editor.post(response.location + "/transfer", data={
+        "csrf": csrf, "action": "copy", "container": "archive",
+    })
+    copy_id = copy.location.rsplit("/", 1)[-1]
+    _run(tmp_path, "rename", copy_id, "backup.txt")
+    _run(tmp_path, "move", copy_id, "library")
+    assert editor.post(response.location + "/delete", data={"csrf": csrf}).status_code == 303
+    store.delete_resource(copy_id)
+    store.delete_user("alice")
+    store.delete_user("editor")
+
+    entries = Store(tmp_path).transactions(resource_id=resource_id)
+    assert [entry["action"] for entry in entries] == [
+        "delete", "copy", "download", "edit_description", "rename", "rename", "upload",
+    ]
+    deleted, copied, download, changed, renamed, rejected, uploaded = entries
+    assert rejected["details"]["status"] == 400 and rejected["filename"] is None
+    assert deleted["actor"] == "editor" and deleted["filename"] == "final.txt"
+    assert copied["copy_id"] == copy_id and copied["details"]["destination"] == "archive"
+    assert download["details"]["status"] == 200
+    assert changed["details"] == {"before": "Draft", "after": "Final <script>"}
+    assert renamed["filename"] == "draft.txt" and renamed["details"]["new_filename"] == "final.txt"
+    assert uploaded["actor_kind"] == "admin" and uploaded["details"]["creator"] == "alice"
+    assert all(event["occurred_at"].endswith("+00:00") for event in entries)
+    history = admin.get(f"/v1/transactions?resource_id={copy_id}", headers=_bearer("test-admin")).json
+    assert [event["action"] for event in history] == ["delete", "move", "rename", "copy"]
+    assert history[-1] == copied
+    page = admin.get(f"/transactions?resource_id={resource_id}")
+    assert page.status_code == 200 and b"Final &lt;script&gt;" in page.data
+    assert b"backup.txt" not in page.data
+    assert token not in json.dumps(store.transactions(limit=100))
+    assert b"test-admin" not in admin.get("/transactions").data
+    assert admin.get("/transactions?actor=editor").status_code == 200
+
+
+def test_transaction_admin_access(tmp_path, backend, monkeypatch):
+    """Require the configured administrator key even for managers and public catalogs."""
+    store = Store(tmp_path)
+    store.create("public", public=True)
+    store.create_user("manager")
+    store.create_profile("staff")
+    store.assign("manager", "staff")
+    store.allow("public", "staff", manage=True)
+    token = store.issue_token("manager")
+    url = "/v1/transactions"
+    assert create_app(store).test_client().get(url, headers=_bearer("key")).status_code == 401
+    monkeypatch.setenv("MEDIAMAN_ADMIN_TOKEN", "key")
+    client = create_app(store).test_client()
+    _web_login(client, token)
+    assert client.get("/transactions").status_code == 403
+    assert client.get("/transactions?format=csv").status_code == 403
+    for headers in ({}, _bearer(token), _bearer("wrong-key"), {"Authorization": "Basic key"}):
+        response = client.get(url, headers=headers)
+        assert response.status_code == 401
+        assert response.json == {"error": "Unauthorized"}
+        assert client.get(url + "?format=csv", headers=headers).status_code == 401
+    for limit in ("0", "-1", "1001", "bad"):
+        assert client.get(f"{url}?limit={limit}", headers=_bearer("key")).status_code == 400
+    response = client.get(url, headers=_bearer("key"))
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert "wrong-key" not in response.text and token not in response.text
+    event = store.transactions(limit=1)[0]
+    assert (event["action"], event["actor_kind"], event["channel"]) == ("transactions", "admin", "api")
+
+
+def test_transaction_csv(tmp_path, backend):
+    """Export all matching rows in order, including copy history and quoted UTF-8 text."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create("archive")
+    store.create_user("alice")
+    name = 'Résumé, "draft".txt'
+    description = 'First line\nSecond line, "quoted"'
+    resource = store.import_media("library", name, BytesIO(b"notes"), "alice", description=description)
+    copy_id = store.transfer_resource(resource, "archive", copy=True)
+    for revision in range(51):
+        store.edit_description(resource, f"Revision {revision}")
+    store.rename_resource(resource, "=formula.txt")
+    store.delete_resource(resource)
+    app = create_app(store, admin_key="key")
+    client = app.test_client()
+    assert client.get("/transactions?format=csv").status_code == 302
+    _web_login(client, "key")
+    page = client.get(f"/transactions?resource_id={resource}")
+    assert b"Export CSV" in page.data and b"format=csv" in page.data
+    url = f"/transactions?format=csv&resource_id={resource}"
+    response = client.get(url + "&before=ignored")
+    assert response.status_code == 200 and response.mimetype == "text/csv"
+    assert response.headers["Content-Disposition"] == "attachment; filename=transactions.csv"
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.content_length == len(response.data)
+    rows = list(csv.DictReader(StringIO(response.text, newline="")))
+    assert len(rows) == 55
+    assert [row["id"] for row in rows] == [
+        entry["id"] for entry in store.transactions(resource_id=resource, limit=100)
+    ]
+    assert rows[0]["filename"] == "'=formula.txt"
+    assert rows[-2]["copy_id"] == copy_id
+    assert rows[-1]["filename"] == name
+    assert json.loads(rows[-1]["details"])["description"] == description
+    assert store.transactions(limit=1)[0]["details"]["count"] == 55
+    api = client.get("/v1" + url, headers=_bearer("key"))
+    assert api.data == response.data
+    empty = client.get("/transactions?format=csv&actor=missing")
+    assert empty.text == response.text.splitlines()[0] + "\r\n"
+
+
+def test_transaction_cli(tmp_path, monkeypatch):
+    """Send CLI history requests to the server without opening a local database."""
+    store = Store(tmp_path)
+    store.create_user("reader")
+    token = store.issue_token("reader")
+    client = create_app(store, admin_key="server-key").test_client()
+
+    class Connection:
+        """Adapt the Flask test client to the CLI HTTP transport."""
+
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 8000)
+
+        def request(self, method, path, headers):
+            """Route the request through the real server authorization checks."""
+            response = client.open(path, method=method, headers=headers)
+            self.response = BytesIO(response.data)
+            self.response.status = response.status_code
+            self.response.reason = response.status.split(" ", 1)[1]
+            self.response.length = 0
+            self.response.headers = Message()
+            self.response.headers["Content-Type"] = response.content_type
+
+        def getresponse(self):
+            """Return the response body and HTTP status."""
+            return self.response
+
+        def close(self):
+            """Close the in-memory response."""
+            self.response.close()
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    monkeypatch.setenv("MEDIAMAN_TOKEN", token)
+    args = ["--data-dir", str(tmp_path / "unused"), "transactions"]
+    runner = CliRunner()
+    assert runner.invoke(_commands, args).exit_code != 0
+    denied = runner.invoke(_commands, args, env={"MEDIAMAN_ADMIN_TOKEN": token})
+    assert denied.exit_code != 0 and "401" in denied.output and token not in denied.output
+    result = runner.invoke(_commands, args + ["--actor", audit.LOCAL.name, "--limit", "1"],
+                           env={"MEDIAMAN_ADMIN_TOKEN": "server-key"})
+    assert result.exit_code == 0
+    entries = json.loads(result.output)
+    assert len(entries) == 1 and entries[0]["action"] == "issue_token"
+    prompted = runner.invoke(_commands, args + ["--before", entries[0]["id"]], input="server-key\n")
+    assert prompted.exit_code == 0 and "server-key" not in prompted.output
+    assert "create_user" in prompted.output
+    assert not (tmp_path / "unused").exists()
+    output = tmp_path / "history.csv"
+    output.write_text("previous")
+    export = args + ["--csv", "--output", str(output), "--actor", audit.LOCAL.name]
+    denied = runner.invoke(_commands, export, env={"MEDIAMAN_ADMIN_TOKEN": token})
+    assert denied.exit_code != 0 and output.read_text() == "previous"
+    env = {"MEDIAMAN_ADMIN_TOKEN": "server-key"}
+    result = runner.invoke(_commands, export, env=env)
+    assert result.exit_code == 0
+    with output.open(newline="", encoding="utf-8") as file:
+        assert [row["action"] for row in csv.DictReader(file)] == ["issue_token", "create_user"]
+    stdout = runner.invoke(_commands, args + ["--csv", "--limit", "1"], env=env)
+    assert stdout.exit_code == 0
+    assert [row["action"] for row in csv.DictReader(StringIO(stdout.output))] == ["export_transactions"]
+
+    def interrupted(self):
+        self.response.length = 100
+        return self.response
+
+    monkeypatch.setattr(Connection, "getresponse", interrupted)
+    previous = output.read_bytes()
+    assert runner.invoke(_commands, export, env=env).exit_code != 0
+    assert output.read_bytes() == previous
+
+
+def test_transaction_access(tmp_path, backend):
+    """Distinguish API uploads, metadata, partial reads, anonymous access and failures."""
+    store = Store(tmp_path)
+    store.create("library", public=True)
+    store.create_user("alice")
+    store.create_profile("writers")
+    store.assign("alice", "writers")
+    store.allow("library", "writers", upload=True)
+    token = store.issue_token("alice")
+    client = create_app(store).test_client()
+    base = "/v1/containers/library/resources"
+    headers = _bearer(token)
+    result = client.post(base, headers=headers, data={"file": (BytesIO(b"sample"), "file.txt")})
+    url = result.location
+    assert client.get(base, headers=headers).status_code == 200
+    assert client.head(url).status_code == 200
+    assert client.get(url, headers={**headers, "Range": "bytes=1-2"}).data == b"am"
+    assert client.get(url, headers={"Range": "bytes=99-"}).status_code == 416
+    assert client.get("/v1/catalog", headers=headers).status_code == 200
+    assert client.get("/health").status_code == 200
+    events = store.transactions(resource_id=result.json["id"])
+    assert [entry["actor"] for entry in events] == ["Anonymous", "alice", "Anonymous", "alice"]
+    assert events[0]["details"]["status"] == 416
+    assert events[1]["details"] == {"method": "GET", "status": 206, "range": "bytes 1-2/6"}
+    assert events[2]["details"]["method"] == "HEAD"
+    assert events[3]["action"] == "upload" and events[3]["channel"] == "api"
+    assert [event["action"] for event in store.transactions(actor="alice")] == [
+        "list_catalog", "read_media", "list_resources", "upload",
+    ]
+    assert token not in json.dumps(store.transactions())
+    headers = {"Authorization": "Bearer invalid-token"}
+    assert client.get("/v1/catalog", headers=headers).status_code == 401
+    assert "invalid-token" not in json.dumps(store.transactions())
+
+
+def test_transaction_pagination_and_rollback(tmp_path, backend, monkeypatch):
+    """Keep pages stable during new activity and roll back changes if logging fails."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_user("alice")
+    resource_id = store.import_media("library", "note.txt", BytesIO(b"text"), "alice")
+    first = store.transactions(limit=1)
+    assert first[0]["action"] == "import"
+    store.rename_resource(resource_id, "new.txt")
+    older = store.transactions(before=first[0]["id"])
+    assert [entry["action"] for entry in older] == ["create_user", "create_container"]
+
+    original = audit.record
+
+    def fail_after_insert(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("Failed to commit log")
+
+    monkeypatch.setattr(audit, "record", fail_after_insert)
+    with pytest.raises(RuntimeError):
+        store.delete_resource(resource_id)
+    assert store.browse(b"", admin=True)[0]["filename"] == "new.txt"
+    assert store.transactions(resource_id=resource_id)[0]["action"] == "rename"
+
+
 def test_private_container(tmp_path, backend):
     """Require the correct grant for metadata, content, HEAD and byte ranges."""
     client = create_app(tmp_path).test_client()
@@ -401,6 +742,7 @@ def test_private_container(tmp_path, backend):
     _run(tmp_path, "assign", "reader", "reviewers")
     source = tmp_path / "notes.txt"
     source.write_text("confidential")
+    os.utime(source, (1704164645, 1704164645))
     resource_id = _run(
         tmp_path, "add", "private", str(source), "--creator", "author",
         "--description", "Notes for review",
@@ -420,13 +762,20 @@ def test_private_container(tmp_path, backend):
 
     headers = _bearer(token)
     assert client.get(base, headers=headers).json == {
+        "folders": [],
         "resources": [
-            {"id": resource_id, "filename": "notes.txt", "media_type": "text/plain",
+            {"id": resource_id, "folder": "", "path": "private/notes.txt",
+             "last_modified": "2024-01-02T03:04:05Z",
+             "filename": "notes.txt", "media_type": "text/plain",
              "size": 12, "creator": "author", "description": "Notes for review"}
         ]
     }
-    assert client.get(url, headers=headers).data == b"confidential"
-    assert client.get(base, headers=_bearer(other)).json == {"resources": []}
+    response = client.get(url, headers=headers)
+    assert response.data == b"confidential"
+    assert response.headers["Last-Modified"] == "Tue, 02 Jan 2024 03:04:05 GMT"
+    files = json.loads(_run(tmp_path, "list-files", "private"))
+    assert files[0]["last_modified"] == datetime.fromtimestamp(1704164645).astimezone().isoformat()
+    assert client.get(base, headers=_bearer(other)).json == {"folders": [], "resources": []}
     assert client.get(url, headers=_bearer(other)).status_code == 404
     assert client.head(url, headers=_bearer(other)).status_code == 404
     assert client.get(url, headers={**_bearer(other), "Range": "bytes=0-3"}).status_code == 404
@@ -442,6 +791,89 @@ def test_private_container(tmp_path, backend):
     assert client.get(url, headers=_bearer(replacement)).status_code == 200
     _run(tmp_path, "revoke-token", "reader")
     assert client.get(url, headers=_bearer(replacement)).status_code == 401
+
+
+def test_folder_paths(tmp_path, backend):
+    """Use the same visibility and streaming rules for paths and stable IDs."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create("archive", public=True)
+    store.create_user("alice")
+    store.create_profile("editors")
+    store.assign("alice", "editors")
+    store.allow("library", "editors", upload=True, manage=True)
+    token = store.issue_token("alice")
+    headers = _bearer(token)
+    client = create_app(store).test_client()
+    base = "/v1/containers/library"
+    listing = base + "/resources"
+    for invalid in ("/photos", "photos/", "photos//2026", "photos/../drafts", ".", "a\\b", "a\n"):
+        result = client.post(listing, headers=headers, data={
+            "folder": invalid, "file": (BytesIO(b"bad"), "clip.txt"),
+        })
+        assert result.status_code == 400
+    result = client.post(listing, headers=headers, data={
+        "folder": "trips/Day 1", "file": (BytesIO(b"hello"), "clip.txt"),
+    })
+    assert result.status_code == 201
+    resource_id = result.json["id"]
+    direct = f"/v1/resources/{resource_id}"
+    path = base + "/by-path/trips/Day%201/clip.txt"
+    assert client.get(path).status_code == 401
+    assert client.get(direct).status_code == 401
+    assert client.get("/v1/resources/missing").status_code == 404
+    assert client.get("/v1/catalog").json["containers"]["archive"]["folders"] == []
+    info = client.get(listing, headers=headers).json
+    assert info["folders"] == ["trips", "trips/Day 1"]
+    assert info["resources"][0]["path"] == "library/trips/Day 1/clip.txt"
+    catalog = client.get("/v1/catalog", headers=headers).json
+    assert catalog["containers"]["library"]["folders"] == info["folders"]
+    assert client.get(listing + "?folder=trips/Day%201", headers=headers).json == info
+    assert client.get(listing + "?folder=", headers=headers).json["resources"] == []
+    for url in (result.location, direct, path):
+        response = client.get(url, headers={**headers, "Range": "bytes=1-3"})
+        assert response.status_code == 206 and response.data == b"ell"
+        assert response.headers["ETag"] == f'"{resource_id}"'
+        assert client.head(url, headers=headers).content_length == 5
+    assert _run(tmp_path, "move", resource_id, "library", "--folder", "review") == resource_id
+    assert client.get(path, headers=headers).status_code == 404
+    assert client.get(direct, headers=headers).data == b"hello"
+    assert client.get(listing, headers=headers).json["folders"] == ["review"]
+    assert _run(tmp_path, "move", resource_id, "archive", "--folder", "final") == resource_id
+    assert client.get(direct).data == b"hello"
+    public_path = "/v1/containers/archive/by-path/final/clip.txt"
+    assert client.get(public_path).data == b"hello"
+    store.import_media("archive", "clip.txt", BytesIO(b"other"), "alice", folder="final")
+    assert client.get(public_path).status_code == 409
+    assert client.get(direct).data == b"hello"
+    store.rename_resource(resource_id, "renamed.txt")
+    assert client.get(public_path).data == b"other"
+    assert client.get(direct).data == b"hello"
+
+
+def test_web_folders(tmp_path, backend):
+    """Upload, filter and copy a resource within one container in the browser."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_user("alice")
+    client = create_app(store, admin_key="test-admin").test_client()
+    csrf = _web_login(client, "test-admin")
+    result = client.post("/resources", data={
+        "csrf": csrf, "container": "library", "creator": "alice",
+        "folder": "drafts", "file": (BytesIO(b"hello"), "notes.txt"),
+    })
+    assert b"library/drafts/notes.txt" in client.get(result.location).data
+    copied = client.post(result.location + "/transfer", data={
+        "csrf": csrf, "container": "library", "action": "copy", "folder": "published",
+    })
+    assert copied.location != result.location
+    page = client.get("/?container=library&folder=published").data
+    assert b"library/published/notes.txt" in page and b"library/drafts" not in page
+    assert copied.location.rsplit("/", 1)[-1].encode() in page
+    modified = store.list_files("library")[0]["last_modified"]
+    assert f'Modified <time datetime="{modified}">'.encode() in page
+    assert b"UTC" not in page
+    assert b"library/drafts" in client.get("/?q=drafts").data
 
 
 def test_public_streaming(tmp_path, backend):
@@ -488,6 +920,83 @@ def test_failed_import(tmp_path, backend):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 
 
+def test_catalog_permissions(tmp_path, backend):
+    """Keep discovery in sync with downloads, including empty containers and revocation."""
+    client = create_app(tmp_path, admin_key="admin-key").test_client()
+    _run(tmp_path, "user-add", "reader")
+    _run(tmp_path, "user-add", "author")
+    token = _run(tmp_path, "token", "reader")
+    headers = _bearer(token)
+    url = "/v1/catalog"
+    assert client.get(url, headers=headers).json == {"username": "reader", "containers": {}}
+    _run(tmp_path, "create", "public", "--public")
+    for name in ("library", "drafts", "empty"):
+        _run(tmp_path, "create", name)
+    source = tmp_path / "notes.txt"
+    source.write_text("notes")
+    for name in ("library", "drafts", "public"):
+        _run(tmp_path, "add", name, str(source), "--creator", "author")
+    for profile in ("editors", "uploaders"):
+        _run(tmp_path, "profile-add", profile)
+        _run(tmp_path, "assign", "reader", profile)
+    _run(tmp_path, "allow", "library", "editors", "--manage")
+    _run(tmp_path, "allow", "library", "uploaders", "--upload")
+    _run(tmp_path, "allow", "empty", "uploaders", "--upload")
+
+    anonymous = client.get(url).json
+    assert anonymous["username"] is None
+    assert set(anonymous["containers"]) == {"public"}
+    result = client.get(url, headers=headers).json
+    assert result["username"] == "reader"
+    containers = result["containers"]
+    assert set(containers) == {"library", "public", "empty"}
+    assert containers["empty"] == {
+        "public": False, "upload": True, "manage": False, "folders": [], "resources": [],
+    }
+    assert containers["library"]["upload"] and containers["library"]["manage"]
+    for name, info in containers.items():
+        listing = client.get(f"/v1/containers/{name}/resources", headers=headers)
+        assert info["resources"] == listing.json["resources"]
+    _run(tmp_path, "unassign", "reader", "uploaders")
+    updated = client.get(url, headers=headers).json["containers"]
+    assert "empty" not in updated and not updated["library"]["upload"]
+    _run(tmp_path, "revoke-token", "reader")
+    for invalid in (headers, _bearer("admin-key"), {"Authorization": "Basic invalid"}):
+        assert client.get(url, headers=invalid).status_code == 401
+
+
+def test_local_list_commands(tmp_path, backend):
+    """Report operator metadata and memberships without returning credentials."""
+    _run(tmp_path, "user-add", "reader")
+    token = _run(tmp_path, "token", "reader")
+    _run(tmp_path, "profile-add", "reviewers")
+    _run(tmp_path, "assign", "reader", "reviewers")
+    _run(tmp_path, "create", "library")
+    _run(tmp_path, "create", "empty")
+    _run(tmp_path, "allow", "library", "reviewers")
+    source = tmp_path / "notes.txt"
+    source.write_text("notes")
+    resource_id = _run(tmp_path, "add", "library", str(source), "--creator", "reader")
+    users = _run(tmp_path, "list-users")
+    assert token not in users
+    assert json.loads(users) == {
+        "reader": {"active": True, "disabled": False, "creator": True, "profiles": ["reviewers"]},
+    }
+    assert json.loads(_run(tmp_path, "list-profiles")) == {"reviewers": ["reader"]}
+    containers = json.loads(_run(tmp_path, "list-containers"))
+    assert containers["empty"] == {"public": False, "profiles": {}}
+    assert containers["library"]["profiles"]["reviewers"]["members"] == ["reader"]
+    files = json.loads(_run(tmp_path, "list-files"))
+    assert files == json.loads(_run(tmp_path, "list-files", "library"))
+    assert files[0]["container"] == "library" and files[0]["id"] == resource_id
+    assert json.loads(_run(tmp_path, "list-files", "empty")) == []
+    entries = Store(tmp_path).transactions(limit=6)
+    assert [entry["action"] for entry in entries] == [
+        "list_files", "list_files", "list_files", "list_containers", "list_profiles", "list_users",
+    ]
+    assert entries[0]["container"] == "empty" and entries[0]["details"]["count"] == 0
+
+
 def test_profile_changes(tmp_path, backend):
     """Overlapping grants apply immediately without issuing new credentials."""
     client = create_app(tmp_path).test_client()
@@ -517,7 +1026,7 @@ def test_profile_changes(tmp_path, backend):
     assert client.get(url, headers=headers).status_code == 200
     _run(tmp_path, "deny", "library", "editors")
     assert client.get(url, headers=headers).status_code == 404
-    assert client.get(base, headers=headers).json == {"resources": []}
+    assert client.get(base, headers=headers).json == {"folders": [], "resources": []}
     _run(tmp_path, "assign", "reader", "reviewers")
     assert client.get(url, headers=headers).status_code == 200
 
@@ -528,6 +1037,8 @@ def _legacy_catalog(tmp_path):
             CREATE TABLE containers (name TEXT PRIMARY KEY, public INTEGER NOT NULL);
             CREATE TABLE grants (container TEXT, client TEXT, digest BLOB,
                                  PRIMARY KEY (container, client));
+            CREATE TABLE users (name TEXT PRIMARY KEY, digest BLOB UNIQUE);
+            INSERT INTO users VALUES ('reader', NULL);
             CREATE TABLE resources (id TEXT PRIMARY KEY, container TEXT, filename TEXT,
                                     media_type TEXT, size INTEGER);
             INSERT INTO containers VALUES ('library', 0);
@@ -549,15 +1060,22 @@ def test_legacy_catalog(tmp_path):
     base = "/v1/containers/library/resources"
     headers = _bearer("legacy")
     assert client.get(f"{base}/old", headers=headers).data == b"old"
+    entry = Store(tmp_path).transactions(resource_id="old")[0]
+    assert entry["actor_kind"] == "legacy" and entry["actor"] == "app"
     assert json.loads(_run(tmp_path, "permissions", "library"))["legacy_clients"] == ["app"]
     _run(tmp_path, "user-add", "author")
     source = tmp_path / "new.txt"
     source.write_bytes(b"new")
-    new = _run(tmp_path, "add", "library", str(source), "--creator", "author")
+    new = _run(tmp_path, "add", "library", str(source), "--creator", "author", "--folder", "hidden")
     assert client.get(f"{base}/{new}", headers=headers).status_code == 404
-    resources = client.get(base, headers=headers).json["resources"]
+    listing = client.get(base, headers=headers).json
+    assert listing["folders"] == []
+    resources = listing["resources"]
     assert [item["id"] for item in resources] == ["old"]
     assert resources[0]["description"] == ""
+    catalog = client.get("/v1/catalog", headers=headers).json
+    assert catalog["username"] is None
+    assert catalog["containers"]["library"]["resources"] == resources
     _run(tmp_path, "revoke", "library", "app")
     assert client.get(f"{base}/old", headers=headers).status_code == 401
 
@@ -572,7 +1090,10 @@ def test_upgrade_media_objects(tmp_path, backend):
     store.assign("alice", "readers")
     token = store.issue_token("alice")
     with store._connect() as db:
-        # Recreate the former one-to-one media layout in the isolated test catalog.
+        # Recreate the catalog before account controls and shared media.
+        db.execute("ALTER TABLE users DROP COLUMN disabled")
+        db.execute("DROP INDEX resources_by_path")
+        db.execute("ALTER TABLE resources DROP COLUMN folder")
         for table in ("media_chunks", "resource_media", "media_objects", "container_permissions"):
             db.execute(f"DROP TABLE {table}")
         db.execute("""CREATE TABLE media_objects (
@@ -591,6 +1112,7 @@ def test_upgrade_media_objects(tmp_path, backend):
     store = Store(tmp_path)
     assert store.visible("library", token) == []
     digest = hashlib.sha256(token.encode()).digest()
+    assert store.identify(digest) == "alice"
     with pytest.raises(PermissionError):
         store.user_upload("library", "note.txt", BytesIO(b"note"), digest)
     with pytest.raises(PermissionError):
@@ -599,6 +1121,7 @@ def test_upgrade_media_objects(tmp_path, backend):
     assert _run(tmp_path, "move", "old", "archive") == "old"
     store.delete_resource("old")
     assert store.visible("archive", "", copied)[0]["modified"] == 123
+    assert store.visible("archive", "")[0]["last_modified"] == "1970-01-01T00:02:03Z"
     assert b"".join(store.stream(copied, 0, 3)) == b"old"
     store.delete_resource(copied)
 
@@ -642,16 +1165,20 @@ def test_migrate_sqlite(tmp_path, postgres):
     source.create("archive", public=True)
     source.create_user("alice")
     source.create_user("bob")
+    source.set_user_disabled("alice", True)
     source.create_profile("readers")
     source.assign("bob", "readers")
     token = source.issue_token("bob")
     path = tmp_path / "document.txt"
     path.write_bytes(b"secret")
-    resource_id = source.add("library", path, "alice", description="Private document")
+    resource_id = source.add("library", path, "alice", description="Private document",
+                             folder="work/drafts")
     source.allow("library", "readers", manage=True, upload=True)
     copied = source.transfer_resource(resource_id, "archive", copy=True)
     path.unlink()
     _run(tmp_path, "migrate-sqlite")
+    assert Store(tmp_path).transactions()[1:] == source.transactions()
+    assert Store(tmp_path).directory()["users"] == source.directory()["users"]
     digest = hashlib.sha256(token.encode()).digest()
     assert Store(tmp_path).container_access(digest)["library"]["can_upload"]
     client = create_app(tmp_path).test_client()
@@ -662,6 +1189,7 @@ def test_migrate_sqlite(tmp_path, postgres):
     with Store(tmp_path)._connect() as db:
         assert db.execute("SELECT count(*) FROM media_objects").fetchone()[0] == 1
     assert Store(tmp_path).visible("library", token)[0]["description"] == "Private document"
+    assert Store(tmp_path).visible("library", token)[0]["path"] == "library/work/drafts/document.txt"
     assert Store(tmp_path).permissions("library") == source.permissions("library")
     with pytest.raises(ValueError, match="empty"):
         Store(tmp_path).migrate_sqlite()
@@ -679,6 +1207,7 @@ def test_migrate_legacy_catalog(tmp_path, postgres):
         target.visible("library", "legacy")
     source.write_bytes(b"old")
     target.migrate_sqlite()
+    assert target.directory()["users"]["reader"]["disabled"] is False
     assert source.read_bytes() == b"old"
     with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
         table = db.execute("SELECT name FROM sqlite_master WHERE name='media_objects'")

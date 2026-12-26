@@ -1,3 +1,15 @@
+// Use the browser's time zone and the offset in effect when the file was modified.
+const fileTimes = document.querySelectorAll(".card-foot time, .details time");
+if (fileTimes.length) {
+  const format = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+  });
+  for (const time of fileTimes) {
+    time.textContent = format.format(new Date(time.dateTime));
+  }
+}
+
 // Keep dialog controls and view preferences local to the browser.
 for (const button of document.querySelectorAll("[data-open]")) {
   button.addEventListener("click", () => document.getElementById(button.dataset.open).showModal());
@@ -74,5 +86,10 @@ for (const button of views) {
   });
 }
 for (const select of document.querySelectorAll(".toolbar select")) {
-  select.addEventListener("change", () => select.form.requestSubmit());
+  select.addEventListener("change", () => {
+    if (select.name === "container") {
+      select.form.elements.namedItem("folder")?.remove();
+    }
+    select.form.requestSubmit();
+  });
 }

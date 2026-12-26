@@ -7,11 +7,14 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 import psycopg2
 from psycopg2.extras import DictCursor
+
+from . import audit
 
 _CHUNK_SIZE = 1024 * 1024
 # Retain legacy grants for migration. A file grant must never expand to a whole container.
@@ -34,7 +37,8 @@ CREATE TABLE IF NOT EXISTS resources (
     container TEXT NOT NULL REFERENCES containers(name),
     filename TEXT NOT NULL,
     media_type TEXT NOT NULL,
-    size BIGINT NOT NULL
+    size BIGINT NOT NULL,
+    folder TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS resources_by_container ON resources(container, filename);
 CREATE TABLE IF NOT EXISTS resource_descriptions (
@@ -62,7 +66,8 @@ CREATE TABLE IF NOT EXISTS video_posters (
 );
 CREATE TABLE IF NOT EXISTS users (
     name TEXT PRIMARY KEY,
-    digest BLOB UNIQUE
+    digest BLOB UNIQUE,
+    disabled INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS profiles (
     name TEXT PRIMARY KEY
@@ -95,7 +100,7 @@ CREATE TABLE IF NOT EXISTS manage_permissions (
     FOREIGN KEY (resource_id, profile) REFERENCES read_permissions(resource_id, profile)
         ON DELETE CASCADE
 );
-"""
+""" + audit.SCHEMA
 
 # Combine rights across memberships, including containers that have no resources yet.
 _PRINCIPAL = """
@@ -105,24 +110,29 @@ WITH principal AS (
            MAX(COALESCE(permission.can_upload, 0)) AS can_upload,
            MAX(COALESCE(permission.can_manage, 0)) AS can_manage
     FROM containers AS c
-    LEFT JOIN users AS u ON u.digest = ?
+    LEFT JOIN users AS u ON u.digest = ? AND u.disabled = 0
     LEFT JOIN grants AS g ON g.container = c.name AND g.digest = ?
     LEFT JOIN memberships AS member ON member.username = u.name
     LEFT JOIN container_permissions AS permission
       ON permission.container = c.name AND permission.profile = member.profile
-    WHERE (CAST(? AS TEXT) IS NULL OR c.name = ?)
+    WHERE c.name = COALESCE(?, c.name)
+      AND (CAST(? AS TEXT) IS NULL OR c.name = (SELECT container FROM resources WHERE id = ?))
     GROUP BY c.name, c.public, u.name, g.client
 )
 """
 # Keep the container row for empty results so the API can distinguish missing credentials.
 _VISIBLE = _PRINCIPAL + """
-SELECT p.public, p.username, p.legacy_client,
-       media.modified, r.id, r.container, r.filename, r.media_type, r.size,
+SELECT p.name AS container_name, p.public, p.username, p.legacy_client,
+       p.profile_count, p.can_upload,
+       media.modified, r.id, r.container, r.folder, r.filename, r.media_type, r.size,
+       r.container || '/' || CASE WHEN r.folder = '' THEN '' ELSE r.folder || '/' END
+           || r.filename AS path,
        creator.username AS creator, COALESCE(info.description, '') AS description,
        p.can_manage
 FROM principal AS p
 LEFT JOIN resources AS r ON r.container = p.name
     AND (CAST(? AS TEXT) IS NULL OR r.id = ?)
+    AND (CAST(? AS TEXT) IS NULL OR (r.folder = ? AND r.filename = ?))
     AND (
         ? <> 0 OR p.public <> 0 OR p.profile_count > 0 OR (
             p.legacy_client IS NOT NULL AND NOT EXISTS (
@@ -134,8 +144,55 @@ LEFT JOIN resource_creators AS creator ON creator.resource_id = r.id
 LEFT JOIN resource_descriptions AS info ON info.resource_id = r.id
 LEFT JOIN resource_media AS link ON link.resource_id = r.id
 LEFT JOIN media_objects AS media ON media.id = link.media_id
-ORDER BY r.filename, r.id
+ORDER BY r.container, r.folder, r.filename, r.id
 """
+
+_RESOURCE_FIELDS = ("id", "path", "folder", "filename", "media_type", "size", "creator", "description")
+
+
+def _last_modified(row):
+    """Format the media timestamp in UTC for file listings."""
+    if row["modified"] is None:
+        return None
+    return datetime.fromtimestamp(row["modified"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resource_metadata(row):
+    """Project the same file metadata for the local CLI and HTTP listings."""
+    metadata = {key: row[key] for key in _RESOURCE_FIELDS}
+    metadata["last_modified"] = _last_modified(row)
+    return metadata
+
+
+def _validate_folder(folder):
+    """Accept the root or a relative path of printable, nonempty folder names."""
+    if not isinstance(folder, str) or folder and any(
+        not part or not part.isprintable() or part in (".", "..") or "\\" in part
+        for part in folder.split("/")
+    ):
+        raise ValueError("Use a relative folder path with printable names separated by slashes.")
+
+
+def folder_paths(resources):
+    """List each occupied folder and its ancestors once, excluding the container root."""
+    folders = set()
+    for resource in resources:
+        folder = resource["folder"]
+        while folder and folder not in folders:
+            folders.add(folder)
+            folder = folder.rpartition("/")[0]
+    return sorted(folders)
+
+
+def _media_type(filename):
+    """Apply the same filename validation and type detection to imports and renames."""
+    if (not filename or not filename.isprintable() or filename in (".", "..")
+            or "/" in filename or "\\" in filename):
+        raise ValueError("Choose a printable filename without a path.")
+    media_type, encoding = mimetypes.guess_type(filename)
+    if not media_type and filename.lower().endswith(".webp"):
+        return "image/webp"
+    return "application/octet-stream" if encoding or not media_type else media_type
 
 
 def _digest(token: str) -> bytes:
@@ -190,6 +247,16 @@ class Store:
             for statement in schema.split(";"):
                 if statement.strip():
                     db.execute(statement)
+            # Existing catalogs predate account controls. Keep their users enabled.
+            user_columns = db.execute("SELECT * FROM users WHERE 1 = 0").description
+            if not any(column[0] == "disabled" for column in user_columns):
+                db.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+            resource_columns = db.execute("SELECT * FROM resources WHERE 1 = 0").description
+            if not any(column[0] == "folder" for column in resource_columns):
+                db.execute("ALTER TABLE resources ADD COLUMN folder TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS resources_by_path ON resources(container, folder, filename)"
+            )
             if "resource_id" in columns:
                 db.execute("INSERT INTO resource_media SELECT id, id FROM media_objects")
             elif not columns and self.backend == "sqlite":
@@ -213,7 +280,7 @@ class Store:
             db.execute("ALTER TABLE media_objects DROP CONSTRAINT media_objects_resource_id_fkey")
 
     @contextmanager
-    def _connect(self, *, streaming=False):
+    def _connect(self, *, streaming=False, cursor_name=None):
         """Close each connection and commit or roll back each write as a unit."""
         if self.backend == "sqlite":
             with closing(sqlite3.connect(self.root / "catalog.sqlite3")) as db, db:
@@ -222,13 +289,14 @@ class Store:
                 yield db
         else:
             with closing(psycopg2.connect(self.url)) as connection:
-                with connection.cursor(cursor_factory=_PostgresCursor) as cursor:
-                    if streaming:
-                        # Avoid holding a transaction open during playback.
-                        connection.autocommit = True
+                if streaming:
+                    # Avoid holding a transaction open during playback.
+                    connection.autocommit = True
+                    with connection.cursor(cursor_factory=_PostgresCursor) as cursor:
                         yield cursor
-                    else:
-                        with connection:
+                else:
+                    with connection:
+                        with connection.cursor(cursor_name, cursor_factory=_PostgresCursor) as cursor:
                             yield cursor
 
     def _upgrade_files(self, db):
@@ -273,17 +341,22 @@ class Store:
             if not {"containers", "resources"} <= tables:
                 raise ValueError("Expected a MediaMan SQLite catalog")
             # Exclude concurrent imports and permission changes until the copy commits.
-            db.execute("LOCK TABLE containers, users, profiles IN EXCLUSIVE MODE")
-            for table in ("containers", "users", "profiles"):
+            db.execute("LOCK TABLE containers, users, profiles, transaction_log IN EXCLUSIVE MODE")
+            for table in ("containers", "users", "profiles", "transaction_log"):
                 if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                     raise ValueError("Migration requires an empty PostgreSQL catalog")
             for table in (
                 "containers", "container_uploads", "users", "profiles", "grants", "resources",
                 "memberships", "resource_creators", "resource_descriptions", "read_permissions",
-                "manage_permissions", "container_permissions",
+                "manage_permissions", "container_permissions", "transaction_log",
             ):
                 if table in tables:
-                    for row in old.execute(f"SELECT * FROM {table}"):
+                    rows = old.execute(f"SELECT * FROM {table}")
+                    if table == "users" and not any(col[0] == "disabled" for col in rows.description):
+                        rows = old.execute("SELECT name, digest, 0 FROM users")
+                    if table == "resources" and not any(col[0] == "folder" for col in rows.description):
+                        rows = old.execute("SELECT id, container, filename, media_type, size, '' FROM resources")
+                    for row in rows:
                         placeholders = ", ".join("?" for _ in row)
                         db.execute(f"INSERT INTO {table} VALUES ({placeholders})", row)
             if "media_objects" in tables:
@@ -291,6 +364,7 @@ class Store:
             else:
                 for resource_id, size in old.execute("SELECT id, size FROM resources"):
                     self._import_legacy(db, self.root, resource_id, size)
+            audit.record(db, audit.LOCAL, "migrate_sqlite")
 
     def _copy_media(self, old, db, *, shared):
         """Copy each media object once, validating every resource's size and reference."""
@@ -328,10 +402,26 @@ class Store:
         if copied != size:
             raise ValueError(f"Incomplete media for {media_id}")
 
-    def create(self, container: str, public: bool = False) -> None:
+    def transactions(self, *, actor="", resource_id="", before="", limit=50) -> list[dict]:
+        """Page through the transaction log, including deleted resources and copy targets."""
+        with self._connect() as db:
+            return audit.read(db, actor=actor, resource_id=resource_id, before=before, limit=limit)
+
+    def export_transactions(self, output, **filters):
+        """Export matching history in order, fetching PostgreSQL rows in batches."""
+        with self._connect(cursor_name="transaction_export") as db:
+            return audit.write_csv(db, output, **filters)
+
+    def record_access(self, actor, action, **details):
+        """Commit one HTTP access event before the response is sent."""
+        with self._connect() as db:
+            audit.record(db, actor, action, **details)
+
+    def create(self, container: str, public: bool = False, *, actor=audit.LOCAL) -> None:
         """Create a container with optional public read access."""
         with self._connect() as db:
             db.execute("INSERT INTO containers VALUES (?, ?)", (container, int(public)))
+            audit.record(db, actor, "create_container", container=container, public=public)
 
     def container_access(self, digest: bytes) -> dict[str, dict]:
         """Resolve all readable containers and their effective rights, including empty ones."""
@@ -339,28 +429,45 @@ class Store:
             rows = db.execute(
                 _PRINCIPAL + """SELECT name, public, can_upload, can_manage FROM principal
                                 WHERE public <> 0 OR profile_count > 0 ORDER BY name""",
-                (digest, digest, None, None),
+                (digest, digest, None, None, None),
             )
             return {row["name"]: dict(row) for row in rows}
 
-    def create_user(self, username: str) -> None:
+    def create_user(self, username: str, *, actor=audit.LOCAL) -> None:
         """Register a user whose credentials can be issued separately."""
         with self._connect() as db:
             db.execute("INSERT INTO users (name) VALUES (?)", (username,))
+            audit.record(db, actor, "create_user", username=username)
+
+    def set_user_disabled(self, username: str, disabled: bool, *, actor=audit.LOCAL) -> None:
+        """Suspend or restore account access while retaining the token and memberships."""
+        with self._connect() as db:
+            result = db.execute(
+                "UPDATE users SET disabled = ? WHERE name = ?", (int(disabled), username)
+            )
+            if not result.rowcount:
+                raise ValueError("Unknown user")
+            action = "disable_user" if disabled else "enable_user"
+            audit.record(db, actor, action, username=username)
 
     def identify(self, digest: bytes) -> str | None:
-        """Resolve a browser session against the user's current token digest."""
+        """Resolve a current token only for an enabled account."""
         with self._connect() as db:
-            row = db.execute("SELECT name FROM users WHERE digest = ?", (digest,)).fetchone()
+            row = db.execute(
+                "SELECT name FROM users WHERE digest = ? AND disabled = 0", (digest,)
+            ).fetchone()
             return row[0] if row else None
 
     def directory(self) -> dict:
         """Return administrative lists without exposing stored credentials."""
         with self._connect() as db:
             users = {
-                name: {"active": bool(active), "creator": bool(creator), "profiles": []}
-                for name, active, creator in db.execute(
-                    """SELECT name, digest IS NOT NULL,
+                name: {
+                    "active": bool(active), "disabled": bool(disabled),
+                    "creator": bool(creator), "profiles": [],
+                }
+                for name, active, disabled, creator in db.execute(
+                    """SELECT name, digest IS NOT NULL, disabled,
                               EXISTS (SELECT 1 FROM resource_creators WHERE username = users.name)
                        FROM users ORDER BY name"""
                 )
@@ -387,7 +494,7 @@ class Store:
                 }
         return {"users": users, "profiles": profiles, "containers": containers, "grants": grants}
 
-    def delete_user(self, username: str) -> None:
+    def delete_user(self, username: str, *, actor=audit.LOCAL) -> None:
         """Remove an account and its memberships while preserving creator records."""
         with self._connect() as db:
             db.execute("DELETE FROM memberships WHERE username = ?", (username,))
@@ -398,8 +505,9 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("This account is missing or owns resources. Revoke its token instead.")
+            audit.record(db, actor, "delete_user", username=username)
 
-    def issue_token(self, username: str) -> str:
+    def issue_token(self, username: str, *, actor=audit.LOCAL) -> str:
         """Rotate the user's bearer token and return its plaintext once."""
         token = secrets.token_urlsafe(32)
         with self._connect() as db:
@@ -408,26 +516,30 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("Unknown user")
+            audit.record(db, actor, "issue_token", username=username)
         return token
 
-    def revoke_token(self, username: str) -> None:
+    def revoke_token(self, username: str, *, actor=audit.LOCAL) -> None:
         """Invalidate the user's token while retaining attribution and memberships."""
         with self._connect() as db:
             result = db.execute("UPDATE users SET digest = NULL WHERE name = ?", (username,))
             if not result.rowcount:
                 raise ValueError("Unknown user")
+            audit.record(db, actor, "revoke_token", username=username)
 
-    def create_profile(self, profile: str) -> None:
+    def create_profile(self, profile: str, *, actor=audit.LOCAL) -> None:
         """Register a profile with no initial resource permissions."""
         with self._connect() as db:
             db.execute("INSERT INTO profiles VALUES (?)", (profile,))
+            audit.record(db, actor, "create_profile", profile=profile)
 
-    def assign(self, username: str, profile: str) -> None:
+    def assign(self, username: str, profile: str, *, actor=audit.LOCAL) -> None:
         """Give a user the container permissions of a profile."""
         with self._connect() as db:
             db.execute("INSERT INTO memberships VALUES (?, ?)", (username, profile))
+            audit.record(db, actor, "assign_profile", username=username, profile=profile)
 
-    def unassign(self, username: str, profile: str) -> None:
+    def unassign(self, username: str, profile: str, *, actor=audit.LOCAL) -> None:
         """Remove one profile from a user."""
         with self._connect() as db:
             result = db.execute(
@@ -435,9 +547,11 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such membership")
+            audit.record(db, actor, "unassign_profile", username=username, profile=profile)
 
     def allow(
-        self, container: str, profile: str, *, upload: bool = False, manage: bool = False
+        self, container: str, profile: str, *, upload: bool = False, manage: bool = False,
+        actor=audit.LOCAL,
     ) -> None:
         """Grant container read access and optional upload and management rights."""
         with self._connect() as db:
@@ -447,8 +561,10 @@ class Store:
                    can_upload = excluded.can_upload, can_manage = excluded.can_manage""",
                 (container, profile, int(upload), int(manage)),
             )
+            audit.record(db, actor, "set_permissions", container=container, profile=profile,
+                         upload=upload, manage=manage)
 
-    def deny(self, container: str, profile: str) -> None:
+    def deny(self, container: str, profile: str, *, actor=audit.LOCAL) -> None:
         """Withdraw one profile's access to a container."""
         with self._connect() as db:
             result = db.execute(
@@ -457,6 +573,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such container permission")
+            audit.record(db, actor, "remove_permissions", container=container, profile=profile)
 
     def permissions(self, container: str) -> dict:
         """Report container visibility and the rights and members of each assigned profile."""
@@ -467,6 +584,7 @@ class Store:
             clients = db.execute(
                 "SELECT client FROM grants WHERE container = ? ORDER BY client", (container,)
             ).fetchall()
+            audit.record(db, audit.LOCAL, "view_permissions", container=container)
         return {
             "public": directory["containers"][container],
             "profiles": directory["grants"][container],
@@ -481,26 +599,34 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such grant")
+            audit.record(db, audit.LOCAL, "revoke_grant", container=container, client=client)
 
-    def add(self, container: str, source: Path, creator: str, description: str = "") -> str:
-        """Import a file with its creator and optional description."""
+    def add(
+        self, container: str, source: Path, creator: str, description: str = "", *, folder: str = "",
+    ) -> str:
+        """Import a file into a container's root or a nested folder."""
         if not source.is_file():
             raise ValueError("Expected a regular file")
         with source.open("rb") as incoming:
             modified = int(os.fstat(incoming.fileno()).st_mtime)
             return self.import_media(
-                container, source.name, incoming, creator, modified, description=description
+                container, source.name, incoming, creator, modified, description=description,
+                folder=folder,
             )
 
     def import_media(
-        self, container, filename, incoming, creator, modified=None, *, description: str = ""
+        self, container, filename, incoming, creator, modified=None, *, description: str = "",
+        actor=audit.LOCAL, folder: str = "",
     ) -> str:
         """Import an uploaded stream, attribution and description in one transaction."""
         with self._connect() as db:
-            return self._save_media(db, container, filename, incoming, creator, description, modified)
+            return self._save_media(
+                db, container, filename, incoming, creator, description, actor, modified, folder
+            )
 
     def user_upload(
-        self, container: str, filename: str, incoming, digest: bytes, *, description: str = ""
+        self, container: str, filename: str, incoming, digest: bytes, *, description: str = "",
+        channel="api", folder: str = "",
     ) -> str:
         """Authorize a user and attribute the upload within the same write transaction."""
         with self._connect() as db:
@@ -508,7 +634,10 @@ class Store:
             if self.backend == "sqlite":
                 db.execute("BEGIN IMMEDIATE")
             creator = self._require_permission(db, container, digest, upload=True)
-            return self._save_media(db, container, filename, incoming, creator, description)
+            actor = audit.Actor(creator, "user", channel)
+            return self._save_media(
+                db, container, filename, incoming, creator, description, actor, folder=folder
+            )
 
     def _require_permission(self, db, container, digest, *, upload):
         """Lock the membership and grant authorizing a write until the transaction commits."""
@@ -516,7 +645,8 @@ class Store:
         query = f"""SELECT u.name FROM users AS u
                     JOIN memberships AS member ON member.username = u.name
                     JOIN container_permissions AS permission ON permission.profile = member.profile
-                    WHERE u.digest = ? AND permission.container = ? AND permission.{right} <> 0"""
+                    WHERE u.digest = ? AND u.disabled = 0
+                      AND permission.container = ? AND permission.{right} <> 0"""
         if self.backend == "postgresql":
             query += " FOR SHARE"
         row = db.execute(query, (digest, container)).fetchone()
@@ -524,19 +654,17 @@ class Store:
             raise PermissionError("Insufficient container permissions.")
         return row[0]
 
-    def _save_media(self, db, container, filename, incoming, creator, description, modified=None):
-        if (not filename.isprintable() or filename in (".", "..")
-                or "/" in filename or "\\" in filename):
-            raise ValueError("Choose a printable filename without a path.")
-        media_type, encoding = mimetypes.guess_type(filename)
-        if not media_type and filename.lower().endswith(".webp"):
-            media_type = "image/webp"
-        if encoding or not media_type:
-            media_type = "application/octet-stream"
+    def _save_media(
+        self, db, container, filename, incoming, creator, description, actor, modified=None,
+        folder="",
+    ):
+        _validate_folder(folder)
+        media_type = _media_type(filename)
         resource_id = uuid4().hex
         db.execute(
-            "INSERT INTO resources VALUES (?, ?, ?, ?, ?)",
-            (resource_id, container, filename, media_type, 0),
+            "INSERT INTO resources (id, container, filename, media_type, size, folder) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (resource_id, container, filename, media_type, 0, folder),
         )
         db.execute("INSERT INTO resource_creators VALUES (?, ?)", (resource_id, creator))
         if description:
@@ -545,6 +673,11 @@ class Store:
             modified = int(time.time())
         size = self._write_chunks(db, resource_id, incoming, modified)
         db.execute("UPDATE resources SET size = ? WHERE id = ?", (size, resource_id))
+        audit.record(
+            db, actor, "import" if actor.kind == "local" else "upload",
+            resource={"id": resource_id, "filename": filename, "container": container, "folder": folder},
+            creator=creator, size=size, description=description.strip(),
+        )
         return resource_id
 
     def _set_description(self, db, resource_id, description):
@@ -560,11 +693,11 @@ class Store:
         else:
             db.execute("DELETE FROM resource_descriptions WHERE resource_id = ?", (resource_id,))
 
-    def _lock_resource(self, db, resource_id, digest):
+    def _lock_resource(self, db, resource_id, digest, actor):
         """Serialize changes and check the current user's rights in the write transaction."""
         if self.backend == "sqlite":
             db.execute("BEGIN IMMEDIATE")
-        query = """SELECT r.container, link.media_id FROM resources AS r
+        query = """SELECT r.id, r.filename, r.container, r.folder, link.media_id FROM resources AS r
                    JOIN resource_media AS link ON link.resource_id = r.id WHERE r.id = ?"""
         if self.backend == "postgresql":
             query += " FOR UPDATE"
@@ -572,30 +705,40 @@ class Store:
         if not resource:
             raise ValueError("Resource no longer exists.")
         if digest is not None:
-            self._require_permission(db, resource["container"], digest, upload=False)
-        return resource
+            username = self._require_permission(db, resource["container"], digest, upload=False)
+            actor = audit.Actor(username, "user", "web")
+        return dict(resource), actor
 
     def transfer_resource(
-        self, resource_id: str, container: str, *, copy: bool, digest: bytes | None = None
+        self, resource_id: str, container: str, *, copy: bool, digest: bytes | None = None,
+        actor=audit.LOCAL, folder: str = "",
     ) -> str:
         """Move a resource or create an independent reference to the same media."""
         with self._connect() as db:
-            resource = self._lock_resource(db, resource_id, digest)
-            if container == resource["container"]:
-                raise ValueError("Choose a different container.")
+            resource, actor = self._lock_resource(db, resource_id, digest, actor)
+            _validate_folder(folder)
+            if container == resource["container"] and folder == resource["folder"]:
+                raise ValueError("Choose a different container or folder.")
             if digest is not None:
                 self._require_permission(db, container, digest, upload=True)
             elif not db.execute("SELECT 1 FROM containers WHERE name = ?", (container,)).fetchone():
                 raise ValueError("Unknown container.")
+            destination = {"destination": container}
+            if folder:
+                destination["destination_folder"] = folder
             if not copy:
-                db.execute("UPDATE resources SET container = ? WHERE id = ?", (container, resource_id))
+                db.execute(
+                    "UPDATE resources SET container = ?, folder = ? WHERE id = ?",
+                    (container, folder, resource_id),
+                )
+                audit.record(db, actor, "move", resource=resource, **destination)
                 return resource_id
 
             new_id = uuid4().hex
             db.execute(
-                """INSERT INTO resources (id, container, filename, media_type, size)
-                   SELECT ?, ?, filename, media_type, size FROM resources WHERE id = ?""",
-                (new_id, container, resource_id),
+                """INSERT INTO resources (id, container, filename, media_type, size, folder)
+                   SELECT ?, ?, filename, media_type, size, ? FROM resources WHERE id = ?""",
+                (new_id, container, folder, resource_id),
             )
             db.execute("INSERT INTO resource_media VALUES (?, ?)", (new_id, resource["media_id"]))
             db.execute(
@@ -608,20 +751,47 @@ class Store:
                    SELECT ?, username FROM resource_creators WHERE resource_id = ?""",
                 (new_id, resource_id),
             )
+            audit.record(db, actor, "copy", resource=resource, copy_id=new_id, **destination)
             return new_id
 
+    def rename_resource(
+        self, resource_id: str, filename: str, *, digest: bytes | None = None, actor=audit.LOCAL
+    ) -> None:
+        """Rename one resource and update its media type under the management lock."""
+        with self._connect() as db:
+            resource, actor = self._lock_resource(db, resource_id, digest, actor)
+            if filename == resource["filename"]:
+                return
+            db.execute(
+                "UPDATE resources SET filename = ?, media_type = ? WHERE id = ?",
+                (filename, _media_type(filename), resource_id),
+            )
+            audit.record(db, actor, "rename", resource=resource, new_filename=filename)
+
     def edit_description(
-        self, resource_id: str, description: str, *, digest: bytes | None = None
+        self, resource_id: str, description: str, *, digest: bytes | None = None,
+        actor=audit.LOCAL,
     ) -> None:
         """Change or clear a description. A missing digest denotes a trusted administrator."""
         with self._connect() as db:
-            self._lock_resource(db, resource_id, digest)
+            resource, actor = self._lock_resource(db, resource_id, digest, actor)
+            row = db.execute(
+                "SELECT description FROM resource_descriptions WHERE resource_id = ?", (resource_id,)
+            ).fetchone()
+            previous = row[0] if row else ""
+            if previous == description.strip():
+                return
             self._set_description(db, resource_id, description)
+            audit.record(db, actor, "edit_description", resource=resource,
+                         before=previous, after=description.strip())
 
-    def delete_resource(self, resource_id: str, *, digest: bytes | None = None) -> None:
+    def delete_resource(
+        self, resource_id: str, *, digest: bytes | None = None, actor=audit.LOCAL
+    ) -> None:
         """Remove the resource and reclaim media only after its last reference is gone."""
         with self._connect() as db:
-            media_id = self._lock_resource(db, resource_id, digest)["media_id"]
+            resource, actor = self._lock_resource(db, resource_id, digest, actor)
+            media_id = resource["media_id"]
             # Concurrent deletions of different references must agree on the last one.
             if self.backend == "postgresql":
                 db.execute("SELECT id FROM media_objects WHERE id = ? FOR UPDATE", (media_id,))
@@ -634,6 +804,7 @@ class Store:
             if not remaining:
                 db.execute("DELETE FROM media_chunks WHERE media_id = ?", (media_id,))
                 db.execute("DELETE FROM media_objects WHERE id = ?", (media_id,))
+            audit.record(db, actor, "delete", resource=resource)
 
     def video_poster(self, resource_id: str) -> bytes | None:
         """Read a cached poster, including an empty result for an undecodable video."""
@@ -677,11 +848,67 @@ class Store:
         """Read browser metadata across containers using the API's visibility rules."""
         with self._connect() as db:
             rows = self._visible_rows(db, digest, None, resource_id, admin)
-        return [dict(row) for row in rows if row["id"] is not None]
+        return [dict(row, last_modified=_last_modified(row)) for row in rows if row["id"] is not None]
 
-    def _visible_rows(self, db, digest, container, resource_id, admin):
-        params = (digest, digest, container, container, resource_id, resource_id, int(admin))
+    def _visible_rows(self, db, digest, container, resource_id, admin, path=None):
+        # Resolve a global ID to its container in the same snapshot as the permission check.
+        global_id = resource_id if container is None else None
+        folder = filename = None
+        if path is not None:
+            folder, _, filename = path.rpartition("/")
+        params = (
+            digest, digest, container, global_id, global_id,
+            resource_id, resource_id, folder, folder, filename, int(admin),
+        )
         return db.execute(_VISIBLE, params).fetchall()
+
+    def list_files(self, container=None) -> list[dict]:
+        """List all resource metadata for a local operator, optionally in one container."""
+        with self._connect() as db:
+            rows = self._visible_rows(db, b"", container, None, True)
+            if container and not rows:
+                raise ValueError("Unknown container")
+            files = [
+                dict(_resource_metadata(row), container=row["container"])
+                for row in rows if row["id"] is not None
+            ]
+            audit.record(db, audit.LOCAL, "list_files", container=container, count=len(files))
+            return files
+
+    def api_catalog(self, token: str) -> tuple[audit.Actor, dict]:
+        """Discover readable containers and files using the same snapshot as downloads."""
+        digest = _digest(token)
+        with self._connect() as db:
+            rows = self._visible_rows(db, digest, None, None, False)
+        # An empty catalog has no container row from which to resolve the user.
+        username = rows[0]["username"] if rows else self.identify(digest)
+        legacy = next((row["legacy_client"] for row in rows if row["legacy_client"]), None)
+        if username:
+            actor = audit.Actor(username, "user", "api")
+        elif legacy:
+            actor = audit.Actor(legacy, "legacy", "api")
+        elif token:
+            raise PermissionError("Invalid token")
+        else:
+            actor = audit.Actor("Anonymous", "anonymous", "api")
+
+        containers = {}
+        for row in rows:
+            if not (row["public"] or row["profile_count"] or row["legacy_client"]):
+                continue
+            name = row["container_name"]
+            if name not in containers:
+                containers[name] = {
+                    "public": bool(row["public"]),
+                    "upload": bool(row["can_upload"]),
+                    "manage": bool(row["can_manage"]),
+                    "resources": [],
+                }
+            if row["id"] is not None:
+                containers[name]["resources"].append(_resource_metadata(row))
+        for info in containers.values():
+            info["folders"] = folder_paths(info["resources"])
+        return actor, {"username": username, "containers": containers}
 
     def visible(self, container: str, token: str, resource_id: str | None = None) -> list[dict]:
         """Return readable metadata from one snapshot of credentials and permissions.
@@ -691,14 +918,30 @@ class Store:
         Raise LookupError for an unknown container and PermissionError for an
         unauthenticated private request. An inaccessible resource is omitted.
         """
+        _, resources = self.api_resources(container, token, resource_id)
+        return resources
+
+    def api_resources(self, container, token, resource_id=None, *, path=None):
+        """Resolve a container listing, an exact relative path or a scoped or global ID."""
         with self._connect() as db:
-            rows = self._visible_rows(db, _digest(token), container, resource_id, False)
+            rows = self._visible_rows(db, _digest(token), container, resource_id, False, path)
         if not rows:
-            raise LookupError("Container not found")
+            raise LookupError("Resource or container not found")
         principal = rows[0]
         if not (principal["public"] or principal["username"] or principal["legacy_client"]):
             raise PermissionError("Authentication required")
-        fields = ("id", "filename", "media_type", "size", "creator", "description")
-        if resource_id is not None:
-            fields += ("modified",)
-        return [{key: row[key] for key in fields} for row in rows if row["id"] is not None]
+        if principal["username"]:
+            actor = audit.Actor(principal["username"], "user", "api")
+        elif principal["legacy_client"]:
+            actor = audit.Actor(principal["legacy_client"], "legacy", "api")
+        else:
+            actor = audit.Actor("Anonymous", "anonymous", "api")
+        resources = []
+        for row in rows:
+            if row["id"] is None:
+                continue
+            metadata = _resource_metadata(row)
+            if resource_id is not None or path is not None:
+                metadata.update(modified=row["modified"], container=row["container"])
+            resources.append(metadata)
+        return actor, resources

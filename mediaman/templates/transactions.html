@@ -1,0 +1,60 @@
+{% extends 'base.html' %}
+{% block title %}Transaction log{% endblock %}
+{% block content %}
+<header>
+  <h1>Transaction log</h1>
+  <a class="button" href="{{ url_for('web.transactions', format='csv', **filters) }}">
+    {{ icon('download') }}Export CSV
+  </a>
+</header>
+<form class="toolbar transaction-filters" method="get">
+  <label>Actor<input name="actor" value="{{ filters.actor }}" placeholder="Exact name"></label>
+  <label>Resource ID<input name="resource_id" value="{{ filters.resource_id }}"></label>
+  <button class="primary">Filter</button>
+  {% if request.args %}<a class="button" href="{{ url_for('web.transactions') }}">Clear</a>{% endif %}
+</form>
+{% if entries %}
+<section class="panel transactions">
+  {% for entry in entries %}
+  <article class="row">
+    <div>
+      <time datetime="{{ entry.occurred_at }}">{{ entry.occurred_at[:10] }} {{ entry.occurred_at[11:23] }} UTC</time>
+      <strong>{{ entry.action|replace('_', ' ')|capitalize }}</strong>
+      {% if entry.details.status %}
+      <small {% if entry.details.status >= 400 %}class="failed"{% endif %}>HTTP {{ entry.details.status }} · {{ entry.details.method }}</small>
+      {% endif %}
+    </div>
+    <div>
+      <a href="{{ url_for('web.transactions', actor=entry.actor) }}">{{ entry.actor }}</a>
+      <small>{{ entry.actor_kind|capitalize }}{% if entry.channel != 'local' %} · {{ entry.channel|upper }}{% endif %}</small>
+    </div>
+    <div>
+      {% if entry.filename %}<strong>{{ entry.filename }}</strong>{% endif %}
+      {% if entry.container %}<span>{{ entry.container }}</span>{% endif %}
+      {% if entry.resource_id %}
+      <a class="resource-id" href="{{ url_for('web.transactions', resource_id=entry.resource_id) }}">{{ entry.resource_id }}</a>
+      {% endif %}
+      {% if entry.copy_id %}
+      <small>Copy ID</small>
+      <a class="resource-id" href="{{ url_for('web.transactions', resource_id=entry.copy_id) }}">{{ entry.copy_id }}</a>
+      {% endif %}
+      {% for key, value in entry.details.items() if key not in ('status', 'method') %}
+      <div class="change"><span>{{ key|replace('_', ' ')|capitalize }}</span>
+        {%- if value is boolean %} {{ 'Yes' if value else 'No' }}
+        {%- elif value == '' %} Empty
+        {%- else %} {{ value }}{% endif -%}
+      </div>
+      {% endfor %}
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% if has_more %}
+<div class="actions">
+  <a class="button" href="{{ url_for('web.transactions', before=entries[-1].id, **filters) }}">Older transactions {{ icon('chevron-right') }}</a>
+</div>
+{% endif %}
+{% else %}
+<div class="empty">No matching transactions.</div>
+{% endif %}
+{% endblock %}

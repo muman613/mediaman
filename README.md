@@ -32,6 +32,29 @@ python -m pip install -e '.[dev]'
 python -m pytest
 ```
 
+## List files, containers and users
+
+With the server running, use a current user token to see the username, readable containers, upload and management rights, and file metadata. The CLI defaults to `http://127.0.0.1:8000`. Set `MEDIAMAN_URL` to your server's HTTPS origin for remote access. Omit the token for public files.
+
+```bash
+# Use an existing token without rotating it.
+MEDIAMAN_TOKEN="$token" mediaman catalog
+```
+
+Local operators can query the entire catalog with the same database settings as the server.
+
+```bash
+# Inspect the local directory, then list all files or just one container.
+mediaman list-users
+mediaman list-profiles
+mediaman list-containers
+mediaman list-files
+mediaman list-files library
+mediaman permissions library
+```
+
+See the [listing and download examples](docs/user-guide.md#list-containers-and-files).
+
 ## Try a private container
 
 Run this example once in a fresh Bash session with the virtual environment active. The example uses a temporary catalog and serves this README as a document.
@@ -68,7 +91,7 @@ kill "$server_pid"
 unset MEDIAMAN_BACKEND MEDIAMAN_DATA_DIR token
 ```
 
-Each import returns a new immutable resource ID. Media types are inferred from filenames. Use `--description` to attach optional plain text to any file.
+Each import returns a new immutable resource ID. Media types are inferred from filenames. Use `--description` to attach optional plain text and `--folder trips/2026` to place the file in a [nested folder](docs/user-guide.md#folders-and-paths).
 
 ## Permissions
 
@@ -78,7 +101,7 @@ Assign users to profiles and grant each profile access to containers. Every assi
 
 In **Containers**, open **Permissions** to grant upload and editing rights. The equivalent command is `mediaman allow CONTAINER PROFILE --upload --manage`. Omit both flags for read-only access. Use `mediaman permissions CONTAINER` to inspect the grants, `mediaman unassign USER PROFILE` to remove a membership or `mediaman deny CONTAINER PROFILE` to withdraw a grant.
 
-The resource page offers **Move or copy** when the user can edit the source and upload to another container. Administrators can use any container. The CLI commands are `mediaman move RESOURCE_ID CONTAINER` and `mediaman copy RESOURCE_ID CONTAINER`. Copies get a new ID and share the original media bytes. The destination's permissions apply immediately.
+The resource page offers **Move or copy** when the user can edit the source and upload to the destination. Administrators can use any container. The CLI commands are `mediaman move RESOURCE_ID CONTAINER` and `mediaman copy RESOURCE_ID CONTAINER`. Both accept `--folder`. Copies get a new ID and share the original media bytes. The destination's permissions apply immediately.
 
 The CLI prints a token only when issuing it. Store it as an application secret. The catalog stores a hash. Running `mediaman token USER` again replaces the previous token. Use `mediaman revoke-token USER` to invalidate it while retaining the user's memberships and creator records.
 
@@ -89,8 +112,12 @@ Resources imported before creator tracking have a null creator. Old application 
 | Request | Response |
 | --- | --- |
 | `GET /health` | JSON service status |
-| `GET /v1/containers/{container}/resources` | JSON object with a `resources` array of readable files. Each entry has `id`, `filename`, `media_type`, `size` in bytes, `creator` and `description`. |
-| `POST /v1/containers/{container}/resources` | Upload a multipart `file` and optional `description` with a user bearer token. Returns 201 and the new resource ID. |
+| `GET /v1/catalog` | Caller username and readable containers with effective rights and file metadata. |
+| `GET /v1/transactions` | [Transaction history](docs/user-guide.md#review-the-transaction-log) with the administrator key as a bearer token. |
+| `GET /v1/containers/{container}/resources` | Lists visible `folders` and `resources` with each file's full `path`, `id` and UTC `last_modified` timestamp. |
+| `POST /v1/containers/{container}/resources` | Upload a multipart `file` with optional `folder` and `description` using a user bearer token. Returns 201 and the new resource ID. |
+| `GET /v1/resources/{id}` | File bytes by ID across containers. |
+| `GET /v1/containers/{container}/by-path/{folder}/{filename}` | File bytes by path. Omit the folder for root files. Duplicate visible paths return 409. |
 | `GET /v1/containers/{container}/resources/{id}` | File bytes with content type, filename and ETag |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without the body |
 

@@ -4,6 +4,9 @@
 {% macro csrf() -%}
 <input type="hidden" name="csrf" value="{{ session.csrf }}">
 {%- endmacro %}
+{% macro modified_time(timestamp) -%}
+{% if timestamp %}<time datetime="{{ timestamp }}">{{ timestamp[:10] }}</time>{% else %}Unknown{% endif %}
+{%- endmacro %}
 {% macro brand() -%}
 <div class="brand"><span>{{ icon('audio-lines') }}</span>MediaMan</div>
 {%- endmacro %}
@@ -34,6 +37,9 @@
       {{ icon(symbol) }}{{ name|title }}
     </a>
     {% endfor %}
+    <a href="{{ url_for('web.transactions') }}" {% if section == 'transactions' %}aria-current="page"{% endif %}>
+      {{ icon('list') }}Transactions
+    </a>
     {% endif %}
   </nav>
   <div class="account">

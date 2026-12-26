@@ -13,20 +13,50 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | Method and path | Successful response |
 | --- | --- |
 | `GET /health` | `200` with `{"status":"ok"}`. This checks the HTTP process. |
+| `GET /v1/catalog` | `200` with the caller's username and all readable containers and files. |
+| `GET /v1/transactions` | `200` with a JSON array of transaction records for the administrator. |
 | `GET /v1/containers/{container}/resources` | `200` with a JSON object containing the visible resources. |
 | `POST /v1/containers/{container}/resources` | `201` with the new resource ID and a `Location` header. |
 | `GET /v1/containers/{container}/resources/{id}` | `200` for the complete file or `206` for a byte range. |
+| `GET /v1/resources/{id}` | Read the file by its stable ID in its current container. |
+| `GET /v1/containers/{container}/by-path/{relative_path}` | Read the file by its folder path and filename. |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without a response body. |
 
-Use the operator-provided container name. Each listing returns the full visible set in filename and ID order, without pagination.
+Each resource listing returns the visible set in folder, filename and ID order, without pagination. Pass `?folder=trips%2F2026` for files directly in that folder or `?folder=` for files at the root. The `folders` array lists all visible folder paths in the container, including ancestors, even with a filter.
+
+### Read transaction history
+
+Send `GET /v1/transactions` with the server administrator key in the bearer header. The server returns 401 for missing or incorrect credentials, including user tokens, and when administrator access is disabled. A browser session alone grants access only to the HTML log.
+
+The response lists the newest events first. Optional query parameters `actor` and `resource_id` match exact values. The resource filter matches both sides of a copy. Pass the last event's `id` as `before` to get the next page. The `limit` defaults to 50 and accepts 1 through 1000. An invalid limit returns 400.
+
+Set `format=csv` to download `transactions.csv` with the same administrator key and filters. This format returns every matching row unless you supply a limit. An empty result contains only the header. The server records the export and row count after preparing the file.
+
+### Discover containers
+
+Send `GET /v1/catalog` with a user bearer token to discover containers without knowing their names. The response maps each readable container name to its visibility, effective upload and management rights, and [resource metadata](#resource-metadata). Empty containers are included.
+
+```json
+{
+  "username": "bob",
+  "containers": {
+    "inbox": {"public": false, "upload": true, "manage": false, "folders": [], "resources": []}
+  }
+}
+```
+
+Anonymous requests return public containers with `username` set to `null`. Legacy application tokens also return `null` and can discover their granted container with only the files eligible for legacy access. An invalid or revoked credential returns 401. The user directory is available to local operators through `mediaman list-users` and to web administrators.
 
 ### Upload a resource
 
-Send a multipart form with a `file` field, an optional plain-text `description` and a current user bearer token, even for a public container. MediaMan derives the creator from the token. The user needs [upload permission](user-guide.md#share-a-container-with-a-profile) through a profile assigned to the container.
+Send a multipart form with a `file` field, optional `folder` and plain-text `description` fields, and a current user bearer token, even for a public container. MediaMan derives the creator from the token. The user needs [upload permission](user-guide.md#share-a-container-with-a-profile) through a profile assigned to the container.
+
+Use a relative folder path such as `projects/guides` or omit it for the container root. Each segment must be nonempty and printable. Leading, trailing and repeated slashes, backslashes, and segments named `.` or `..` return 400. Send the basename in the file part.
 
 ```bash
 # Submit a file to an enabled inbox using the signed-in user's token.
 curl -fsS -H "Authorization: Bearer $MEDIAMAN_TOKEN" -F 'file=@README.md' \
+  --form-string 'folder=projects/guides' \
   --form-string 'description=MediaMan setup and usage' \
   http://127.0.0.1:8000/v1/containers/inbox/resources
 ```
@@ -37,9 +67,13 @@ The response body contains `{"id":"…"}`. Follow the relative `Location` with t
 
 ```json
 {
+  "folders": ["trips", "trips/2026"],
   "resources": [
     {
       "id": "e0b25374f0d84bb6bd7c28b076db2e4f",
+      "path": "library/trips/2026/clip.mp4",
+      "last_modified": "2026-07-18T14:30:00Z",
+      "folder": "trips/2026",
       "filename": "clip.mp4",
       "media_type": "video/mp4",
       "size": 1048576,
@@ -50,9 +84,18 @@ The response body contains `{"id":"…"}`. Follow the relative `Location` with t
 }
 ```
 
-Use the opaque string `id` with its container name to fetch bytes. Names can repeat. Each import produces a new ID, even for identical files. The `size` is in bytes. The `creator` is the registered user named by the operator during import, or `null` for older files. The `description` is an empty string when omitted. Media types come from the filename extension. Unknown types and filenames with a recognized compression encoding use `application/octet-stream`.
+The `path` joins the container, optional folder and filename. The root has an empty `folder` string. Each import produces a new ID, even for identical files. The `size` is in bytes. The `creator` is the registered user named by the operator during import, or `null` for older files. The `description` is an empty string when omitted. Media types come from the filename extension. Unknown types and filenames with a recognized compression encoding use `application/octet-stream`.
+
+The `last_modified` field gives the media modification time in UTC in ISO 8601 format, with second precision. It matches the HTTP `Last-Modified` header. Local imports use the source file's modification time. Browser and API uploads use the time MediaMan received the file. Renames, moves and description edits preserve the timestamp. Copies share it with the original.
 
 ### Request media bytes
+
+For the example above, use either of these URLs. Percent-encode each path segment separately, keeping the slash separators. For a root file use `/v1/containers/library/by-path/clip.mp4`.
+
+- `/v1/containers/library/by-path/trips/2026/clip.mp4`
+- `/v1/resources/e0b25374f0d84bb6bd7c28b076db2e4f`
+
+The ID URL follows moves and renames. The container-scoped ID URL continues to work while the resource stays in that container. All three support GET, HEAD, conditional requests and byte ranges. If several visible files share a path, use the ID to select a specific file.
 
 A successful file response includes `Content-Type`, `Content-Length`, `Content-Disposition` and an `ETag`. Audio, video, plain text and PDF use inline disposition. Other files use attachment disposition. The server sends the imported bytes directly.
 
@@ -82,7 +125,7 @@ def preview() -> None:
         resources = json.load(response)["resources"]
 
     for item in resources:
-        print(item["id"], item["filename"], item["size"])
+        print(item["id"], item["path"], item["last_modified"], item["size"])
     first = next((item for item in resources if item["size"] > 0), None)
     if first is None:
         return
@@ -111,10 +154,11 @@ HTTP errors use a JSON object with an `error` string, such as `{"error":"Not Fou
 
 | Result | Meaning and client action |
 | --- | --- |
-| `200` with `{"resources":[]}` | The caller can query the container and currently sees no files. |
+| `200` with `"resources":[]` | The caller can query the container and currently sees no matching files. |
 | `401` with `WWW-Authenticate: Bearer realm="MediaMan"` | The private request lacks a valid token. Check the header or obtain a replacement. |
 | `404` | The container or resource is unknown, the ID belongs to another container, or the resource is hidden. Refresh the listing and check the selected ID. |
 | `405` | The route does not support the requested method. Use GET or HEAD for reads. |
+| `409` | Multiple visible resources share the requested path. Fetch one by ID. |
 | `416` | The requested range is unsatisfiable. Check the size and correct the offsets. |
 
 A profile change affects the next request. A response already streaming can finish. Treat a listing as a snapshot and handle a later 404 even when the ID came from that listing.
@@ -164,12 +208,13 @@ Each operation opens a database connection. PostgreSQL uses psycopg2 and SQLite 
 | --- | --- |
 | `containers` | Container name and public flag |
 | `container_permissions` | Container and profile pairs that grant read access and optional upload and management rights |
-| `resources` | ID, container, original filename, media type and size |
+| `resources` | ID, container, relative folder, current filename, media type and size |
+| `transaction_log` | UTC time, actor, action, resource snapshot, optional copy ID and JSON details |
 | `resource_media` | One media reference per resource, shared by copies |
 | `media_objects` | Media ID and modification time, including for empty files |
 | `media_chunks` | Binary payloads keyed by media ID and starting byte offset |
 | `video_posters` | Midpoint JPEGs generated on first request, or empty bytes for videos without a readable frame |
-| `users` | Username and SHA-256 digest of the current random token, or null |
+| `users` | Username, optional SHA-256 digest of the current random token and disabled flag |
 | `profiles` | Named groups that receive read grants |
 | `memberships` | User and profile pairs |
 | `resource_creators` | One registered creator per new resource |
@@ -177,16 +222,20 @@ Each operation opens a database connection. PostgreSQL uses psycopg2 and SQLite 
 | `read_permissions`, `manage_permissions`, `container_uploads` | Historical access records retained for older catalogs |
 | `grants` | Existing application credentials scoped to a container for older resources |
 
-`Store.add`, `Store.import_media` and `Store.user_upload` accept an optional `description` keyword. Each import generates a UUID and writes the resource, creator, description and media in one transaction. The payload is split into 1 MiB chunks so imports and playback can use bounded memory. A failed import rolls back all rows. The [migration command](user-guide.md#migrate-to-postgresql) also accepts the older file-backed SQLite layout.
+Catalog writes append their log entry in the same database transaction. The log keeps names and IDs as snapshots without foreign keys. The HTTP response hook records reads and rejected requests separately, using the identity from the authorization query. It records the response before streaming and excludes health probes and static files. Application credentials and session values stay out of the log. See [Review the transaction log](user-guide.md#review-the-transaction-log).
 
-`Store.transfer_resource` updates a resource's container for a move. A copy inserts a new resource and a reference to the existing media. The last deletion reclaims its chunks. The migration copies each shared media object once.
+`Store.add`, `Store.import_media` and `Store.user_upload` accept optional `folder` and `description` keywords. Existing catalogs gain a `folder` column with an empty string for root files. Each import generates a UUID and writes the resource, creator, description and media in one transaction. The payload is split into 1 MiB chunks so imports and playback can use bounded memory. A failed import rolls back all rows. The [migration command](user-guide.md#migrate-to-postgresql) also accepts the older file-backed SQLite layout.
+
+`Store.transfer_resource` updates a resource's container and folder for a move. A copy inserts a new resource and a reference to the existing media. The last deletion reclaims its chunks. The migration copies each shared media object once.
+
+The administrator's **Users** menu calls `Store.set_user_disabled` to update the account and record the change in one transaction. Existing catalogs default to enabled users. Browser sessions, API queries and write permissions require an enabled account to resolve a user token.
 
 The store checks the user's current profile memberships in the write transaction. Uploads require upload permission. Edits and deletions require management permission. Moves and copies require management permission at the source and upload permission at the destination. Administrators can manage every container.
 
 `Store.visible` resolves the token and filters resources in one SQL statement. Its optional ID narrows the same query used for listings. A resource is readable when at least one condition holds.
 
 - Its container is public.
-- The user belongs to a profile assigned to its container.
+- The enabled user belongs to a profile assigned to its container.
 - A legacy application token matches the container and the resource predates creator tracking.
 
 The query preserves the container row when no resources match. This lets the API distinguish an unknown container, a missing credential and an authenticated user with an empty result. It returns only metadata fields to the client. The content handler resolves conditional requests and byte ranges from metadata first. For a GET with a body, `Store.stream` fetches only the chunks intersecting the requested range. HEAD and 304 responses need no payload reads.

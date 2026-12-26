@@ -32,19 +32,37 @@ Start the server with `mediaman --backend sqlite serve` for SQLite or `mediaman 
 4. In **Library**, select **Upload resource**, choose a file, container and creator, then upload. You can describe the image or file in **Description**. The resource page shows the description. For images, the description also serves as alternative text.
 5. In **Containers**, open **Permissions** beside the container. Choose the profile and select **Grant access**. Every member can now read all resources in that container.
 
-Check **Upload** to let members add resources, including to an empty container. Check **Edit & delete** to let them change descriptions, delete resources and transfer them to another container. Select **Save** to change an existing grant or **Remove** to withdraw it. A user's rights combine all their profiles. Public containers allow anyone to read.
+Check **Upload** to let members add resources, including to an empty container. Check **Edit & delete** to let them rename resources, change descriptions, delete resources and transfer them to another container. Select **Save** to change an existing grant or **Remove** to withdraw it. A user's rights combine all their profiles. Public containers allow anyone to read.
+
+### Temporarily disable a user
+
+Sign in with the administrator key and open **Users**. Select **Manage** beside the user, then **Disable access**. On the next request, MediaMan blocks sign-in, existing browser sessions and authenticated API access for that account. Public files remain available to anyone.
+
+Only the administrator can restore access. Open **Manage** for the disabled user and select **Enable access**. The user keeps their token, profile memberships and creator records. If the browser returned to the sign-in page, the user can sign in with the same token.
+
+### Folders and paths
+
+In **Upload resource**, enter a folder such as `trips/2026` to place `clip.mp4` at `library/trips/2026/clip.mp4`. Leave **Folder** blank to put the file at `library/clip.mp4`. Existing files start at the root.
+
+Folders appear when you add files and disappear when the last file in that branch is removed. Permissions apply to the whole container. In **Library**, select a container to see its folder filter. Choose a folder to see files directly inside it. Both library views and the resource page show the full path, ID and last modified time in your browser’s time zone.
+
+For a local import, run `mediaman add library clip.mp4 --creator alice --folder trips/2026`. Use `mediaman list-files library` to see the paths, IDs and modification times. Both `list-files` and `catalog` use the time zone of the computer running the CLI and include the offset for the date shown. Local imports use the source file's modification time. Browser and API uploads use the upload time.
+
+### Rename a resource
+
+Open the resource, select **Rename**, enter the new filename and select **Save filename**. The CLI equivalent is `mediaman rename RESOURCE_ID NEW_FILENAME`. The resource keeps its ID and content. MediaMan uses the new extension to determine the media type.
 
 ### Move or copy a resource
 
-Open a resource and choose **Move or copy**. The list shows other containers where your profiles allow uploads. You need **Edit & delete** in the source container and **Upload** in the destination. Administrators can use any container.
+Open a resource and choose **Move or copy**. Select a destination container and enter a folder, or leave it blank for the root. You can choose a different folder in the same container. You need **Edit & delete** in the source container and **Upload** in the destination. Administrators can use any container.
 
-**Move** keeps the ID and changes the container. **Copy** creates a new ID with the same creator, filename and description. Each description can then be edited independently. Both entries share the same media bytes. Deleting an entry removes its media only when it was the last reference. The destination's permissions apply to the transferred resource.
+**Move** keeps the ID and changes the path. **Copy** creates a new ID with the same creator, filename and description. Each description can then be edited independently. Both entries share the same media bytes. Deleting an entry removes its media only when it was the last reference. The destination's permissions apply to the transferred resource.
 
-The administrator can also run `mediaman move RESOURCE_ID CONTAINER` or `mediaman copy RESOURCE_ID CONTAINER`. Both commands print the resulting ID.
+The administrator can also run `mediaman move RESOURCE_ID CONTAINER` or `mediaman copy RESOURCE_ID CONTAINER`. Both commands accept `--folder trips/2026` and print the resulting ID.
 
 ### Browse and preview resources
 
-Sign in with your user token. The library shows public files and resources in containers assigned to your profiles. Search by filename, filter by container or type, or switch between grid and list views. Select a file to preview it or download it. Preview support depends on the browser and format. Use the sign-out button beside your name when finished.
+Sign in with your user token. The library shows public files and resources in containers assigned to your profiles. Search by path or filename, filter by container, folder or type, or switch between grid and list views. Select a file to preview it or download it. Preview support depends on the browser and format. Use the sign-out button beside your name when finished.
 
 The library and video player show a still from halfway through the video. MediaMan generates it on first view and saves it for later visits. The library shows a video icon if a still is unavailable.
 
@@ -82,6 +100,22 @@ curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8000/health
 
 A running server returns `{"status":"ok"}`. The token belongs to Bob. Keep it private and give it only to the application acting for him. Issuing a new token for Bob immediately invalidates the previous one.
 
+## List containers and files
+
+Use `mediaman catalog` from any machine with the CLI installed. It contacts the server over HTTP and needs only the server address and your existing token. In the exercise, the server runs at the default address and `token` holds Bob's token.
+
+```bash
+# Discover everything Bob can read without knowing the container names.
+MEDIAMAN_TOKEN="$token" mediaman catalog
+
+# Request the same JSON with curl.
+curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:8000/v1/catalog
+```
+
+For a remote server, pass `--url https://media.example.org` or set `MEDIAMAN_URL` to its HTTPS origin. Run `mediaman catalog` with `MEDIAMAN_TOKEN` unset to see public containers and files.
+
+The exercise returns `username` of `bob` and one entry under `containers` named `library`. Its `resources` list contains `README.md` with `alice` as the creator. Both `upload` and `manage` are false. Each readable container appears even when its list is empty. Use the container name and resource ID to download a file.
+
 ## Read a file
 
 For the exercise, use the token already in the shell. For a separate session, set `token` to the value supplied by your operator and choose an output path with `output=./downloaded-file`. Replace the host and container in `base` with the values you received. Use an HTTPS address for remote connections.
@@ -92,7 +126,7 @@ base=http://127.0.0.1:8000/v1/containers/library/resources
 curl -fsS -H "Authorization: Bearer $token" "$base"
 ```
 
-The response contains a `resources` array. Each entry has an `id`, original `filename`, `media_type`, byte `size`, `creator` and `description`. Bob sees only `README.md`. In a separate session, set `shared` to the ID from this list. The exercise already stored it in `shared`.
+The response contains a `folders` array and a `resources` array. Each entry has an `id`, full `path`, UTC `last_modified` timestamp, relative `folder`, `filename`, `media_type`, byte `size`, `creator` and `description`. Bob sees only `README.md`. In a separate session, set `shared` to the ID from this list. The exercise already stored it in `shared`.
 
 ```bash
 # Save the document under a new name and preview its first 32 bytes.
@@ -100,7 +134,7 @@ curl -fsS -H "Authorization: Bearer $token" "$base/$shared" -o "${output:-$MEDIA
 curl -fsS -H "Authorization: Bearer $token" -H 'Range: bytes=0-31' "$base/$shared"
 ```
 
-For a public container, omit the authorization header.
+For a public container, omit the authorization header. You can also use `/v1/resources/$shared` on the same server to follow the file by ID after a move, or `/v1/containers/library/by-path/README.md` to read the file by its current path. If multiple visible resources share a path, the server returns 409. Use the ID to choose a specific file.
 
 ## Change access
 
@@ -141,7 +175,42 @@ Both requests return `404`. The exercise database remains in the temporary direc
 
 ## Manage your catalog
 
-Use the same database settings for the CLI and the server. MediaMan stores the imported bytes, resource metadata, users and permissions together.
+Use the same database settings for the CLI and the server. MediaMan stores the imported bytes, resource metadata, users, permissions and transaction log together.
+
+### Review the transaction log
+
+Sign in with the administrator key and select **Transactions**. The newest events appear first in UTC. Filter by an exact actor name or resource ID, or select **View transactions** on a resource page. A copy appears in the history of both IDs. History remains available after deletion.
+
+The log records uploads, renames, description changes, transfers, deletions, account and permission changes, and access to the catalog and media. Each listing records its scope and count. A media request records the HTTP status and any served byte range. Playback can generate several requests. These events record the response before streaming begins, so they indicate access rather than a completed download.
+
+The actor is the signed-in user, the shared web administrator, the local OS account, a legacy client or an anonymous visitor. For an administrator upload or local import, the creator field identifies the person credited for the file. MediaMan starts recording activity when the updated application first opens the catalog.
+
+Run `mediaman transactions` to request the latest 50 entries as JSON from the running server. Enter the administrator key at the hidden prompt or set `MEDIAMAN_ADMIN_TOKEN` in the CLI environment. The server checks the same key as the browser. User tokens, including those with **Edit & delete** permission, cannot read the log.
+
+The CLI connects to `http://127.0.0.1:8000` by default. For a remote server, pass `--url https://media.example.org` or set `MEDIAMAN_URL` to its HTTPS origin. Only loopback addresses support HTTP for this command.
+
+Use `--actor NAME`, `--resource-id ID` or both to filter. Use `--before TRANSACTION_ID` with the last entry's `id` to see older events. Set `--limit` to a number from 1 to 1000.
+
+### Export transaction history as CSV
+
+On **Transactions**, apply any filters and select **Export CSV**. The browser downloads `transactions.csv` with every matching entry, newest first, including entries on other pages. Clear the filters to export the entire history.
+
+From the CLI, use `mediaman transactions --csv --output history.csv` to save the export locally. A successful download replaces an existing file at that path. Omit `--output` to write CSV to standard output. The same administrator key and filters apply. CSV includes all matching entries unless you specify `--limit`.
+
+The UTF-8 file includes one row per transaction. The `details` column contains JSON for action-specific values such as previous and updated descriptions. MediaMan prefixes text that could trigger a spreadsheet formula with an apostrophe.
+
+### List users and permissions
+
+These operator commands use the local database and report the entire catalog. In the exercise, both `library` and `drafts` appear. The `active` flag means the user has a current token. The `disabled` flag means the account is suspended, even if it has a current token. The `creator` flag means at least one file credits that user.
+
+| Command | JSON output |
+| --- | --- |
+| `mediaman list-users` | Usernames, profile memberships, account status, token status and creator status |
+| `mediaman list-profiles` | Profiles and their members |
+| `mediaman list-containers` | Container visibility, granted profiles, members and rights |
+| `mediaman list-files` | All file metadata, including container and creator |
+| `mediaman list-files library` | File metadata for `library` |
+| `mediaman permissions library` | Grants for `library`, including legacy application clients |
 
 ### PostgreSQL
 
@@ -174,7 +243,7 @@ Pause writes to the SQLite catalog and back it up. Create an empty PostgreSQL da
 mediaman --backend postgresql --data-dir ~/.local/share/mediaman migrate-sqlite
 ```
 
-The command reads the SQLite source without modifying it. It copies the media, IDs, users, token digests and permissions in one PostgreSQL transaction. If a file is missing or its size differs from the catalog, the copy rolls back. Correct the source and retry. A populated destination is rejected.
+The command reads the SQLite source without modifying it. It copies the media, IDs, users, token digests, permissions and transaction history in one PostgreSQL transaction. If a file is missing or its size differs from the catalog, the copy rolls back. Correct the source and retry. A populated destination is rejected.
 
 After migration, select PostgreSQL for the CLI and server. Check a listing and download a file with an existing token before retiring the old catalog.
 
