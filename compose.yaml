@@ -1,0 +1,37 @@
+services:
+  mediaman:
+    build: .
+    restart: unless-stopped
+    environment:
+      MEDIAMAN_BACKEND: sqlite
+      MEDIAMAN_DATA_DIR: /data
+      MEDIAMAN_ADMIN_TOKEN: "${MEDIAMAN_ADMIN_TOKEN:?Run scripts/configure-https.py first}"
+      MEDIAMAN_SESSION_KEY: "${MEDIAMAN_SESSION_KEY:?Run scripts/configure-https.py first}"
+    volumes:
+      - catalog:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      mediaman:
+        condition: service_healthy
+    environment:
+      MEDIAMAN_HOST: "${MEDIAMAN_HOST:?Set the HTTPS hostname or address}"
+    ports:
+      - "${MEDIAMAN_BIND:?Set the Pi LAN address}:443:443/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  catalog:
+  caddy_data:
+  caddy_config:

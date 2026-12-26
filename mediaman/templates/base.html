@@ -1,0 +1,56 @@
+{% macro icon(name) -%}
+<svg class="icon" aria-hidden="true"><use href="{{ url_for('static', filename='icons.svg') }}#{{ name }}"></use></svg>
+{%- endmacro %}
+{% macro csrf() -%}
+<input type="hidden" name="csrf" value="{{ session.csrf }}">
+{%- endmacro %}
+{% macro brand() -%}
+<div class="brand"><span>{{ icon('audio-lines') }}</span>MediaMan</div>
+{%- endmacro %}
+{% macro close() -%}
+<button type="button" class="plain" aria-label="Close" data-close>{{ icon('x') }}</button>
+{%- endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}MediaMan{% endblock %} · MediaMan</title>
+  <link rel="icon" href="{{ url_for('static', filename='mark.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='web.css') }}">
+  <script src="{{ url_for('static', filename='web.js') }}" defer></script>
+</head>
+<body>
+{% block body %}
+<aside>
+  {{ brand() }}
+  <nav aria-label="Main">
+    <a href="{{ url_for('web.library') }}" {% if not section and request.endpoint != 'web.token' %}aria-current="page"{% endif %}>
+      {{ icon('library-big') }}Library
+    </a>
+    {% if g.admin %}
+    {% for name, symbol in [('containers','folder-closed'), ('users','users'), ('profiles','shield-check')] %}
+    <a href="{{ url_for('web.directory', section=name) }}" {% if section == name or (name == 'users' and request.endpoint == 'web.token') %}aria-current="page"{% endif %}>
+      {{ icon(symbol) }}{{ name|title }}
+    </a>
+    {% endfor %}
+    {% endif %}
+  </nav>
+  <div class="account">
+    <span class="avatar">{{ g.username[0]|upper }}</span>
+    <strong>{{ g.username }}</strong>
+    <form method="post" action="{{ url_for('web.logout') }}">
+      {{ csrf() }}
+      <button class="plain" title="Sign out" aria-label="Sign out">{{ icon('log-out') }}</button>
+    </form>
+  </div>
+</aside>
+<main>
+  {% for message in get_flashed_messages() %}
+  <div role="status" class="notice">{{ icon('check') }}{{ message }}</div>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+{% endblock %}
+</body>
+</html>

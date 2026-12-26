@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mediaman"
+version = "0.1.0"
+description = "An HTTP media server with container-scoped read access"
+requires-python = ">=3.10"
+dependencies = ["Flask>=3.0.3,<4", "psycopg2-binary>=2.9.10,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+mediaman = "mediaman.cli:main"
+
+[tool.setuptools]
+packages = ["mediaman"]
+
+[tool.setuptools.package-data]
+mediaman = ["templates/*.html", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

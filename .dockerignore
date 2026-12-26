@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!pyproject.toml
+!mediaman/
+!mediaman/**
+**/__pycache__
+**/*.pyc

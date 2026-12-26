@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% block title %}Sign in{% endblock %}
+{% block body %}
+<div class="login">
+  <div class="art">{{ brand() }}</div>
+  <form method="post" class="signin">
+    {{ csrf() }}
+    <h1>Sign in</h1>
+    <p>Enter your user token or administrator key.</p>
+    <label for="token">Access token</label>
+    <div class="secret">
+      <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+      <button type="button" class="plain" aria-label="Show token" data-reveal>{{ icon('eye') }}</button>
+    </div>
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    <button class="primary">Sign in {{ icon('arrow-right') }}</button>
+    <p class="hint">Running the server locally? Find the administrator key in the terminal where you started MediaMan.</p>
+  </form>
+</div>
+{% endblock %}

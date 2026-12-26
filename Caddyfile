@@ -1,0 +1,11 @@
+{
+	skip_install_trust
+	auto_https disable_redirects
+	# Clients connecting to an IP literal usually omit TLS server name indication.
+	default_sni {$MEDIAMAN_HOST}
+}
+
+https://{$MEDIAMAN_HOST} {
+	tls internal
+	reverse_proxy mediaman:8000
+}

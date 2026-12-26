@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% block title %}Access token{% endblock %}
+{% block content %}
+<header><h1>Access token</h1></header>
+<section class="panel padded narrow">
+  <h2>{{ username }}</h2>
+  <p>Copy the token now and send it securely to this user. MediaMan shows it only once.</p>
+  <div class="line">
+    <input readonly value="{{ token }}" aria-label="Access token" id="issued">
+    <button data-copy="issued">{{ icon('copy') }}Copy</button>
+  </div>
+  <a class="button primary" href="{{ url_for('web.directory', section='users') }}">Done</a>
+</section>
+{% endblock %}

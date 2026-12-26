@@ -1,0 +1,85 @@
+{% extends 'base.html' %}
+{% block title %}{{ resource.filename }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('web.library') }}">Back to library</a>
+<header>
+  <h1>{{ resource.filename }}</h1>
+  <a class="button primary" href="{{ url_for('web.media', resource_id=resource.id, download=1) }}">{{ icon('download') }}Download</a>
+</header>
+{% set source = url_for('web.media', resource_id=resource.id) %}
+{% set kind = resource.media_type|kind %}
+<div class="details">
+  <div class="preview {{ kind }}">
+    {% if kind == 'video' %}
+    <video controls preload="none" poster="{{ url_for('web.poster', resource_id=resource.id) }}" src="{{ source }}"></video>
+    {% elif kind == 'audio' %}
+    {{ icon('audio-lines') }}
+    <audio controls preload="metadata" src="{{ source }}"></audio>
+    {% elif kind == 'image' %}
+    <img src="{{ source }}" alt="{{ resource.description or resource.filename }}">
+    {% elif resource.media_type.startswith('text/') or resource.media_type == 'application/pdf' %}
+    <iframe title="{{ resource.filename }}" src="{{ source }}"></iframe>
+    {% else %}
+    {{ icon('file-text' if kind == 'document' else 'file') }}
+    <p>Download this file to open it.</p>
+    {% endif %}
+  </div>
+  <section class="panel padded">
+    <h2>Details</h2>
+    <dl>
+      {% if resource.description %}
+      <dt>Description</dt><dd class="description">{{ resource.description }}</dd>
+      {% endif %}
+      <dt>Container</dt><dd>{{ resource.container }}</dd>
+      <dt>Visibility</dt><dd>{{ 'Public' if resource.public else 'Private' }}</dd>
+      <dt>Creator</dt><dd>{{ resource.creator or 'Unknown' }}</dd>
+      <dt>Size</dt><dd>{{ resource.size|size }}</dd>
+      <dt>Media type</dt><dd>{{ resource.media_type }}</dd>
+      <dt>Resource ID</dt><dd class="resource-id">{{ resource.id }}</dd>
+    </dl>
+    {% if g.admin or resource.can_manage %}
+    <div class="actions">
+      <button data-open="description">{{ icon('pencil') }}Edit description</button>
+      {% if targets %}
+      <button data-open="transfer">Move or copy</button>
+      {% endif %}
+    </div>
+    {% if targets %}
+    <dialog id="transfer">
+      <header><h2>Move or copy</h2>{{ close() }}</header>
+      <form method="post" class="stack" action="{{ url_for('web.transfer', resource_id=resource.id) }}">
+        {{ csrf() }}
+        <label>Destination container
+          <select name="container" required>
+            <option value="">Choose a container</option>
+            {% for name, public in targets.items() %}
+            <option value="{{ name }}">{{ name }} · {{ 'Public' if public else 'Private' }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <p>Moving keeps the resource ID. Copying creates a new ID. The destination’s permissions apply to both. Anyone can read files in public containers.</p>
+        <div class="actions">
+          <button name="action" value="move">Move</button>
+          <button name="action" value="copy">Copy</button>
+        </div>
+      </form>
+    </dialog>
+    {% endif %}
+    <dialog id="description">
+      <header><h2>Edit description</h2>{{ close() }}</header>
+      <form method="post" class="stack" action="{{ url_for('web.edit_description', resource_id=resource.id) }}">
+        {{ csrf() }}
+        <textarea name="description" aria-label="Description" rows="5" autofocus>{{ resource.description }}</textarea>
+        <button class="primary">Save description</button>
+      </form>
+    </dialog>
+    {% endif %}
+    {% if g.admin or resource.can_manage %}
+    <form method="post" class="delete" action="{{ url_for('web.delete', resource_id=resource.id) }}">
+      {{ csrf() }}
+      <button class="danger" data-confirm="Permanently delete this resource?">Delete resource</button>
+    </form>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

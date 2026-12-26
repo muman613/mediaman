@@ -1,0 +1,145 @@
+{% extends 'base.html' %}
+{% set labels = {'users':'Add user', 'profiles':'Create profile', 'containers':'Create container'} %}
+{% set fields = {'users':'username', 'profiles':'profile', 'containers':'container'} %}
+{% set items = {'users':users, 'profiles':profiles, 'containers':containers}[section] %}
+{% block title %}{{ section|title }}{% endblock %}
+{% block content %}
+<header>
+  <h1>{{ section|title }}</h1>
+  <button class="primary" data-open="create">{{ icon('plus') }}{{ labels[section] }}</button>
+</header>
+{% if items %}
+<div class="panel directory">
+  {% for name, data in items.items() %}
+  <div class="row">
+    <div class="identity">
+      <span class="avatar">{{ name[0]|upper if section == 'users' else icon('shield-check' if section == 'profiles' else 'folder-closed') }}</span>
+      <strong>{{ name }}</strong>
+    </div>
+    {% if section == 'users' %}
+    <span class="status {{ 'active' if data.active else '' }}">{{ 'Token active' if data.active else 'No token' }}</span>
+    <div class="tags">
+      {% for profile in data.profiles %}<span>{{ profile }}</span>{% else %}<span>No profiles</span>{% endfor %}
+    </div>
+    <button data-open="user-{{ loop.index }}">Manage {{ icon('chevron-right') }}</button>
+    {% elif section == 'profiles' %}
+    <div class="tags">
+      {% for member in data %}<span>{{ member }}</span>{% else %}<span>No members</span>{% endfor %}
+    </div>
+    <a href="{{ url_for('web.directory', section='users') }}">Manage users {{ icon('chevron-right') }}</a>
+    {% else %}
+    <span class="status">{{ icon('globe' if data else 'lock-keyhole') }}{{ 'Public' if data else 'Private' }}</span>
+    <button data-open="access-{{ loop.index }}">Permissions {{ icon('chevron-right') }}</button>
+    <a href="{{ url_for('web.library', container=name) }}">Browse {{ icon('chevron-right') }}</a>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <div class="empty-icon">{{ icon({'users':'users','profiles':'shield-check','containers':'folder-closed'}[section]) }}</div>
+  <h2>No {{ section }} yet</h2>
+  {% if section == 'users' %}<p>Add a user to record a creator or give someone access to files.</p>
+  {% elif section == 'profiles' %}<p>Assign a profile to users, then grant it access to containers.</p>
+  {% else %}<p>Create a container to organize files and choose their visibility.</p>{% endif %}
+</div>
+{% endif %}
+<dialog id="create" {% if request.args.get('new') %}data-start{% endif %}>
+  <header><h2>{{ labels[section] }}</h2>{{ close() }}</header>
+  <form method="post" class="stack">
+    {{ csrf() }}
+    <label>{{ fields[section]|title }}
+      <input name="{{ fields[section] }}" required maxlength="64" pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" autocomplete="off" autofocus>
+    </label>
+    {% if section == 'containers' %}
+    <label>Visibility
+      <select name="visibility">
+        <option value="private">Private · Assigned profiles</option>
+        <option value="public">Public · Anyone can read every file</option>
+      </select>
+    </label>
+    {% endif %}
+    <button class="primary">{{ labels[section] }}</button>
+  </form>
+</dialog>
+{% if section == 'containers' %}
+{% for name, public in containers.items() %}
+<dialog id="access-{{ loop.index }}">
+  <header><h2>{{ name }} permissions</h2>{{ close() }}</header>
+  {% if public %}<p>Anyone can read this container.</p>{% endif %}
+  {% for profile, rights in grants[name].items() %}
+  <form method="post" class="grant" action="{{ url_for('web.permission', container=name) }}">
+    {{ csrf() }}
+    <input type="hidden" name="profile" value="{{ profile }}">
+    <strong>{{ profile }}</strong>
+    <small>{{ rights.members|join(', ') or 'No members' }}</small>
+    <div class="line">
+      <label><input type="checkbox" name="upload" value="1" {% if rights.upload %}checked{% endif %}>Upload</label>
+      <label><input type="checkbox" name="manage" value="1" {% if rights.manage %}checked{% endif %}>Edit &amp; delete</label>
+      <button>Save</button>
+      <button name="remove" value="1">Remove</button>
+    </div>
+  </form>
+  {% endfor %}
+  {% set available = profiles.keys()|reject('in', grants[name])|list %}
+  {% if available %}
+  <form method="post" class="grant" action="{{ url_for('web.permission', container=name) }}">
+    {{ csrf() }}
+    <label>Profile
+      <select name="profile">{% for profile in available %}<option>{{ profile }}</option>{% endfor %}</select>
+    </label>
+    <div class="line">
+      <label><input type="checkbox" name="upload" value="1">Upload</label>
+      <label><input type="checkbox" name="manage" value="1">Edit &amp; delete</label>
+      <button>Grant access</button>
+    </div>
+  </form>
+  {% elif not profiles %}
+  <a href="{{ url_for('web.directory', section='profiles') }}?new=1">Create a profile first</a>
+  {% endif %}
+  {% if profiles %}<p>Every assigned profile can read all resources in this container. Moving or copying requires Edit &amp; delete here and Upload in the destination.</p>{% endif %}
+</dialog>
+{% endfor %}
+{% endif %}
+{% if section == 'users' %}
+{% for username, user in users.items() %}
+<dialog id="user-{{ loop.index }}">
+  <header><h2>{{ username }}</h2>{{ close() }}</header>
+  <h3>Profiles</h3>
+  {% for profile in user.profiles %}
+  <form method="post" class="line" action="{{ url_for('web.membership', username=username) }}">
+    {{ csrf() }}
+    <input type="hidden" name="profile" value="{{ profile }}">
+    <span>{{ profile }}</span><button name="remove" value="1">Remove</button>
+  </form>
+  {% endfor %}
+  {% set available = profiles.keys()|reject('in',user.profiles)|list %}
+  {% if available %}
+  <form method="post" class="line" action="{{ url_for('web.membership', username=username) }}">
+    {{ csrf() }}
+    <select name="profile" aria-label="Profile">{% for name in available %}<option>{{ name }}</option>{% endfor %}</select>
+    <button>Assign profile</button>
+  </form>
+  {% elif not profiles %}
+  <a href="{{ url_for('web.directory', section='profiles') }}?new=1">Create a profile first</a>
+  {% endif %}
+  <h3>Access token</h3>
+  <form method="post" class="actions" action="{{ url_for('web.token', username=username) }}">
+    {{ csrf() }}
+    {% if user.active %}
+    <button class="danger" name="revoke" value="1" data-confirm="Revoke this user's token and end their access?">Revoke token</button>
+    <button class="primary" data-confirm="Replace the current token? The previous one will stop working.">Rotate token</button>
+    {% else %}
+    <button class="primary">{{ icon('key-round') }}Issue token</button>
+    {% endif %}
+  </form>
+  {% if not user.creator %}
+  <form class="delete" method="post" action="{{ url_for('web.delete_user', username=username) }}">
+    {{ csrf() }}
+    <button class="danger" data-confirm="Delete this user and remove their profile memberships?">Delete user</button>
+  </form>
+  {% endif %}
+</dialog>
+{% endfor %}
+{% endif %}
+{% endblock %}

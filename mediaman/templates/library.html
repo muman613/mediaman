@@ -1,0 +1,124 @@
+{% extends 'base.html' %}
+{% block title %}Library{% endblock %}
+{% block content %}
+<header>
+  <h1>Resource library</h1>
+  {% if g.admin or upload_targets %}
+  <button class="primary" data-open="upload">{{ icon('upload') }}Upload resource</button>
+  {% endif %}
+</header>
+<form class="toolbar" method="get">
+  <div class="search">
+    {{ icon('search') }}
+    <input name="q" aria-label="Search resources" type="search" placeholder="Search resources" value="{{ search }}">
+  </div>
+  <select name="container" aria-label="Filter by container">
+    <option value="">All containers</option>
+    {% for name in containers %}<option {% if container == name %}selected{% endif %}>{{ name }}</option>{% endfor %}
+  </select>
+  <select name="type" aria-label="Filter by type">
+    <option value="">All types</option>
+    {% for key, label in types.items() %}<option value="{{ key }}" {% if category == key %}selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select>
+  <button class="filter">Search</button>
+  {% if resources %}
+  <div class="views">
+    <button type="button" aria-label="Grid view" data-view="grid" aria-pressed="true">{{ icon('layout-grid') }}</button>
+    <button type="button" aria-label="List view" data-view="list" aria-pressed="false">{{ icon('list') }}</button>
+  </div>
+  {% endif %}
+</form>
+<div class="summary">
+  {{ resources|length }} resource{{ '' if resources|length == 1 else 's' }}
+  {% if search or category or container %}<a href="{{ url_for('web.library') }}">Clear filters</a>{% endif %}
+</div>
+{% if resources %}
+<div class="resources grid">
+  {% for item in resources %}
+  {% set kind = item.media_type|kind %}
+  <a class="card" href="{{ url_for('web.detail', resource_id=item.id) }}">
+    <div class="thumb {{ kind }}">
+      {% if kind == 'image' %}
+      <img loading="lazy" src="{{ url_for('web.media', resource_id=item.id) }}" alt="">
+      {% elif kind == 'video' %}
+      {{ icon('video') }}
+      <img loading="lazy" src="{{ url_for('web.poster', resource_id=item.id) }}" alt="">
+      {% else %}
+      {{ icon({'audio':'audio-lines','document':'file-text'}.get(kind,kind)) }}
+      {% endif %}
+    </div>
+    <div class="card-info">
+      <strong title="{{ item.filename }}">{{ item.filename }}</strong>
+      <span>{{ types[kind] }} · {{ item.size|size }}</span>
+    </div>
+    <div class="card-foot">
+      <span>{{ icon('folder-closed') }}{{ item.container }}</span>
+      <span title="{{ 'Public' if item.public else 'Private' }}">{{ icon('globe' if item.public else 'lock-keyhole') }}</span>
+    </div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <div class="empty-icon">{{ icon('library-big') }}</div>
+  {% if search or category or container %}
+  <h2>No matching resources</h2>
+  <p>Try a different filename, container or type.</p>
+  {% elif g.admin %}
+  <h2>Your library is empty</h2>
+  <p>Upload a file to get started. Each file needs a container and a creator.</p>
+  {% if not containers or not users %}
+  <div class="actions">
+    {% if not containers %}<a class="button" href="{{ url_for('web.directory', section='containers') }}?new=1">{{ icon('folder-plus') }}Create container</a>{% endif %}
+    {% if not users %}<a class="button" href="{{ url_for('web.directory', section='users') }}?new=1">{{ icon('user-round-plus') }}Add user</a>{% endif %}
+  </div>
+  {% endif %}
+  {% else %}
+  <h2>No shared resources</h2>
+  {% if upload_targets %}
+  <p>Use Upload resource to add your first file.</p>
+  {% else %}
+  <p>Ask your administrator to grant your profile access to a container.</p>
+  {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+{% if g.admin or upload_targets %}
+<dialog id="upload">
+  <header><h2>Upload resource</h2>{{ close() }}</header>
+  {% if g.admin and (not containers or not users) %}
+  <p>Before uploading, set up a container and a user for the creator.</p>
+  <div class="actions">
+    {% if not containers %}<a class="button" href="{{ url_for('web.directory', section='containers') }}?new=1">Create container</a>{% endif %}
+    {% if not users %}<a class="button" href="{{ url_for('web.directory', section='users') }}?new=1">Add user</a>{% endif %}
+  </div>
+  {% else %}
+  <form action="{{ url_for('web.upload') }}" method="post" enctype="multipart/form-data" class="stack">
+    {{ csrf() }}
+    <label>File<input type="file" name="file" required></label>
+    <label>Description (optional)
+      <textarea name="description" rows="3" placeholder="Describe the image or file"></textarea>
+    </label>
+    <label>Container
+      <select name="container" required>
+        {% for name, public in upload_targets.items() %}
+        <option value="{{ name }}" {% if name == container %}selected{% endif %}>{{ name }} · {{ 'Public' if public else 'Private' }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% if g.admin %}
+    <label>Creator
+      <select name="creator" required>
+        <option value="">Select user</option>
+        {% for name in users %}<option>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
+    {% else %}
+    <p>Creator: {{ g.username }}. Files in public containers are visible to everyone.</p>
+    {% endif %}
+    <button class="primary">{{ icon('upload') }}Upload resource</button>
+  </form>
+  {% endif %}
+</dialog>
+{% endif %}
+{% endblock %}
