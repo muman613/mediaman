@@ -1,6 +1,5 @@
 """Browse MediaMan over HTTP, administer a local catalog and start the server."""
 
-import http.client
 import json
 import os
 import re
@@ -8,17 +7,15 @@ import secrets
 import shutil
 import sqlite3
 import sys
-from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import click
 import psycopg2
 
 from .api import create_app
 from .audit import LOCAL
+from .client import localize_file_times, read_catalog, save_response, server_response
 from .store import Store
 
 
@@ -50,7 +47,7 @@ def _name(ctx, param, value):
 @click.pass_context
 def _commands(ctx, data_dir: Path, backend: str):
     """Manage users, profiles, media containers and resource access."""
-    if ctx.invoked_subcommand not in {"catalog", "transactions"}:
+    if ctx.invoked_subcommand not in {"browser", "catalog", "transactions"}:
         ctx.obj = Store(data_dir, backend)
 
 
@@ -60,53 +57,25 @@ _server_url = click.option(
 )
 
 
-@contextmanager
-def _server_response(url, path, token, *, administrator=False):
-    """Read a single server response without forwarding credentials on redirects."""
-    origin = urlsplit(url)
-    if (origin.scheme not in ("http", "https") or not origin.hostname
-            or origin.username is not None or origin.path not in ("", "/")
-            or origin.query or origin.fragment):
-        raise click.BadParameter("Use an HTTP or HTTPS server origin.", param_hint="--url")
-    if administrator and origin.scheme == "http" and origin.hostname not in {
-        "localhost", "127.0.0.1", "::1",
-    }:
-        raise click.BadParameter("Use HTTPS for remote administrator access.", param_hint="--url")
-    headers = {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    connect = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
-    connection = connect(origin.hostname, origin.port, timeout=10)
-    try:
-        connection.request("GET", path, headers=headers)
-        response = connection.getresponse()
-        if response.status != 200:
-            raise click.ClickException(f"MediaMan returned HTTP {response.status} {response.reason}")
-        yield response
-    except (OSError, http.client.HTTPException, ValueError) as error:
-        raise click.ClickException(f"Could not read the MediaMan server: {error}") from error
-    finally:
-        connection.close()
-
-
-def _localize_file_times(files):
-    """Display file times with the client's local offset for each instant."""
-    for item in files:
-        timestamp = item.get("last_modified")
-        if timestamp:
-            modified = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-            item["last_modified"] = modified.astimezone().isoformat()
-
-
 @_commands.command()
 @_server_url
 def catalog(url: str):
     """List readable containers and files over HTTP using MEDIAMAN_TOKEN if set."""
-    with _server_response(url, "/v1/catalog", os.getenv("MEDIAMAN_TOKEN")) as response:
-        result = json.load(response)
-    for container in result["containers"].values():
-        _localize_file_times(container["resources"])
+    result = read_catalog(url, os.getenv("MEDIAMAN_TOKEN"))
     click.echo(json.dumps(result, indent=2))
+
+
+@_commands.command()
+@_server_url
+@click.option("--ca-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Trusted server CA certificate for private HTTPS deployments.")
+def browser(url: str, ca_file: Path | None):
+    """Explore containers, folders and files in the desktop client."""
+    try:
+        from .browser import launch
+    except ImportError as error:
+        raise click.ClickException("The desktop browser requires Python with Tkinter.") from error
+    launch(url, ca_file, os.getenv("MEDIAMAN_TOKEN", ""))
 
 
 @_commands.command()
@@ -146,7 +115,7 @@ def list_containers(store: Store):
 def list_files(store: Store, container: str | None):
     """List file metadata in all local containers or just CONTAINER."""
     files = store.list_files(container)
-    _localize_file_times(files)
+    localize_file_times(files)
     click.echo(json.dumps(files, indent=2))
 
 
@@ -207,30 +176,16 @@ def transactions(
     if as_csv or output:
         filters["format"] = "csv"
     path = "/v1/transactions?" + urlencode(filters)
-    with _server_response(url, path, key, administrator=True) as response:
+    with server_response(url, path, key, administrator=True) as response:
         if not (as_csv or output):
             click.echo(json.dumps(json.load(response), indent=2))
             return
         if response.headers.get_content_type() != "text/csv":
             raise click.ClickException("The server did not return a CSV export.")
         if output:
-            _save_csv(response, output)
+            save_response(response, output, "CSV download")
         else:
             shutil.copyfileobj(response, sys.stdout.buffer)
-
-
-def _save_csv(response, output):
-    """Publish a private file only after the entire download has succeeded."""
-    with NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
-        path = Path(temporary.name)
-        try:
-            shutil.copyfileobj(response, temporary)
-            if response.length:
-                raise click.ClickException("Incomplete CSV download.")
-            temporary.close()
-            path.replace(output)
-        finally:
-            path.unlink(missing_ok=True)
 
 
 @_commands.command()
