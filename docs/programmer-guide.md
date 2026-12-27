@@ -20,6 +20,7 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | `POST /v1/containers/{container}/resources` | `201` with the new resource ID and a `Location` header. |
 | `GET /v1/containers/{container}/resources/{id}` | `200` for the complete file or `206` for a byte range. |
 | `GET /v1/resources/{id}` | Read the file by its stable ID in its current container. |
+| `GET /v1/resources/{id}/thumbnail` | Get a JPEG preview with the same access checks as the original. |
 | `GET /v1/containers/{container}/by-path/{relative_path}` | Read the file by its folder path and filename. |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without a response body. |
 
@@ -78,7 +79,31 @@ curl -fsS -H "Authorization: Bearer $MEDIAMAN_TOKEN" -F 'file=@README.md' \
   http://127.0.0.1:8000/v1/containers/inbox/resources
 ```
 
-The response body contains `{"id":"…"}`. Follow the relative `Location` with the same token to read the file. A missing or invalid user token returns 401, an unavailable upload target returns 403, and a missing file or invalid filename returns 400.
+The response body contains `{"id":"…","filename":"scene (2).mp4"}`. Uploads reserve the filename within the container and folder in the same transaction as the file. If `scene.mp4` already exists, the server uses the first available numbered name, starting with `scene (2).mp4`. The check includes files hidden from the uploader. Use the returned filename and ID. Follow the relative `Location` with the same token to read the file. A missing or invalid user token returns 401, an unavailable upload target returns 403, and a missing file or invalid filename returns 400.
+
+### Select media from an application
+
+On Linux, install `python -m pip install -e '.[picker]'` and run the following commands in a desktop session with GNOME Keyring. Set `MEDIAMAN_URL` for the default origin and `MEDIAMAN_CA_FILE` for a private CA, or pass `--url` and `--ca-file` to each command.
+
+```bash
+# Select up to three images in the order the caller will use them.
+mediaman browser --pick input --kind image --limit 3 --extension .png --extension .jpg
+
+# Choose a writable destination. The upload creates any new folders.
+mediaman browser --pick output --filename scene.mp4 --location library/scenes
+```
+
+The PySide6 picker returns one JSON object on stdout. Cancel returns success with empty stdout. Input returns `{"server":"https://media.example","resources":[{"id":"…","filename":"frame.png"}]}`. Output returns `{"server":"https://media.example","container":"library","folder":"scenes","filename":"scene.mp4"}`. The user can unlock an existing token or connect and save a new one. Transfers read the token for that server from GNOME Keyring.
+
+```bash
+# Use the returned server, ID, container, folder and name in the transfer commands.
+mediaman download --url https://media.example --progress RESOURCE_ID frame.png
+mediaman upload --url https://media.example --progress --folder scenes --filename scene.mp4 library render.mp4
+```
+
+Download writes the file after all bytes arrive. Upload prints the server receipt on stdout. With `--progress`, each command reports `progress BYTES TOTAL` lines on stderr. A total of zero indicates an unknown or empty length. Wait for a successful exit before deleting temporary files.
+
+The picker requests previews on selection. `GET /v1/resources/{id}/thumbnail` uses the regular resource authorization, including for cached previews. FFmpeg scales a supported raster image to fit 480 × 480 pixels or extracts a video midpoint frame up to 960 × 960 pixels. The response is JPEG. Unsupported, missing, hidden or undecodable resources return 404. Missing extraction tools and timeouts return 503.
 
 ### Resource metadata
 

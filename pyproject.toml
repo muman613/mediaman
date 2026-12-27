@@ -12,6 +12,7 @@ dependencies = ["Flask>=3.0.3,<4", "psycopg2-binary>=2.9.10,<3", "paho-mqtt>=2.1
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
 keyring = ["SecretStorage>=3.5,<4; sys_platform == 'linux'"]
+picker = ["PySide6-Essentials>=6.7,<7", "SecretStorage>=3.5,<4; sys_platform == 'linux'"]
 
 [project.scripts]
 mediaman = "mediaman.cli:main"

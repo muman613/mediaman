@@ -12,6 +12,8 @@ After [installing MediaMan](#development-setup), run `mediaman --backend sqlite 
 
 To explore a remote library with a user token, run `mediaman browser --url https://media.home.arpa`. The [desktop client](docs/user-guide.md#browse-with-the-desktop-client) displays containers and folders as tiles and lets you inspect and download files.
 
+For application integration on Linux, install `python -m pip install -e '.[picker]'`. The [PySide6 picker](docs/programmer-guide.md#select-media-from-an-application) previews images and video stills, selects inputs or writable destinations, and uses the MediaMan token in GNOME Keyring.
+
 HTTP gives applications standard clients, conditional requests and byte ranges for seeking in media. The development server listens on loopback. For remote access, run the Flask application behind a production WSGI server and an HTTPS endpoint to protect bearer tokens and content in transit.
 
 ## Database setup
@@ -118,8 +120,9 @@ Resources imported before creator tracking have a null creator. Old application 
 | `GET /v1/changes?since={revision}` | [Container changes](docs/programmer-guide.md#watch-container-changes) for the caller. Returns as soon as the caller's library changes. |
 | `GET /v1/transactions` | [Transaction history](docs/user-guide.md#review-the-transaction-log) with the administrator key as a bearer token. |
 | `GET /v1/containers/{container}/resources` | Lists visible `folders` and `resources` with each file's full `path`, `id` and UTC `last_modified` timestamp. |
-| `POST /v1/containers/{container}/resources` | Upload a multipart `file` with optional `folder` and `description` using a user bearer token. Returns 201 and the new resource ID. |
+| `POST /v1/containers/{container}/resources` | Upload a multipart `file` with optional `folder` and `description` using a user bearer token. Returns 201 with the new ID and unique filename. |
 | `GET /v1/resources/{id}` | File bytes by ID across containers. |
+| `GET /v1/resources/{id}/thumbnail` | Authorized JPEG preview for a raster image or a video midpoint. |
 | `GET /v1/containers/{container}/by-path/{folder}/{filename}` | File bytes by path. Omit the folder for root files. Duplicate visible paths return 409. |
 | `GET /v1/containers/{container}/resources/{id}` | File bytes with content type, filename and ETag |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without the body |

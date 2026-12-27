@@ -12,6 +12,7 @@ from werkzeug.exceptions import HTTPException
 
 from .audit import ADMIN, Actor
 from .events import ContainerEvents
+from .poster import thumbnail
 from .store import Store, _digest, folder_paths
 from .web import register_web
 
@@ -83,7 +84,7 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
-        if request.endpoint in ("web.media", "web.poster", "content", "content_by_path"):
+        if request.endpoint in ("web.media", "web.poster", "content", "content_by_path", "preview"):
             response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
         else:
             response.headers["Content-Security-Policy"] = (
@@ -202,7 +203,7 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
             return {"error": "A file is required."}, 400
         g.resource = {"filename": file.filename}
         try:
-            resource_id = store.user_upload(
+            receipt = store.receive_upload(
                 container, file.filename, file.stream, digest,
                 description=request.form.get("description", ""),
                 folder=request.form.get("folder", ""),
@@ -211,9 +212,19 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
             abort(403)
         except ValueError as error:
             return {"error": str(error)}, 400
-        return {"id": resource_id}, 201, {
-            "Location": url_for("content", container=container, resource_id=resource_id)
+        g.resource = receipt
+        return receipt, 201, {
+            "Location": url_for("content", container=container, resource_id=receipt["id"])
         }
+
+    @app.get("/v1/resources/<resource_id>/thumbnail")
+    def preview(resource_id):
+        """Authorize each preview, even when its JPEG is already cached."""
+        matches = visible(None, resource_id)
+        if not matches:
+            abort(404)
+        g.resource = matches[0]
+        return thumbnail(store, g.resource)
 
     @app.get("/v1/resources/<resource_id>")
     @app.get("/v1/containers/<container>/resources/<resource_id>")

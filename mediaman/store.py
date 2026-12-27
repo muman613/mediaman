@@ -706,10 +706,12 @@ class Store:
 
     def import_media(
         self, container, filename, incoming, creator, modified=None, *, description: str = "",
-        actor=audit.LOCAL, folder: str = "",
+        actor=audit.LOCAL, folder: str = "", unique=False,
     ) -> str:
         """Import an uploaded stream, attribution and description in one transaction."""
         with self._connect() as db:
+            if unique:
+                filename = self._upload_name(db, container, folder, filename)
             return self._save_media(
                 db, container, filename, incoming, creator, description, actor, modified, folder
             )
@@ -718,16 +720,46 @@ class Store:
         self, container: str, filename: str, incoming, digest: bytes, *, description: str = "",
         channel="api", folder: str = "",
     ) -> str:
-        """Authorize a user and attribute the upload within the same write transaction."""
+        """Return the ID of an authorized upload."""
+        return self.receive_upload(
+            container, filename, incoming, digest, description=description, channel=channel, folder=folder
+        )["id"]
+
+    def receive_upload(
+        self, container, filename, incoming, digest, *, description="", channel="api", folder="",
+    ):
+        """Authorize and store an upload, returning its ID and allocated filename."""
         with self._connect() as db:
             # Serialize policy changes with the upload on both database backends.
             if self.backend == "sqlite":
                 db.execute("BEGIN IMMEDIATE")
             creator = self._require_permission(db, container, digest, upload=True)
             actor = audit.Actor(creator, "user", channel)
-            return self._save_media(
+            filename = self._upload_name(db, container, folder, filename)
+            resource_id = self._save_media(
                 db, container, filename, incoming, creator, description, actor, folder=folder
             )
+            return {"id": resource_id, "filename": filename}
+
+    def _upload_name(self, db, container, folder, filename):
+        """Reserve a name against all uploads, including files hidden from the uploader."""
+        _media_type(filename)
+        _validate_folder(folder)
+        if self.backend == "postgresql":
+            # A separate query after the lock sees the previous uploader's commit.
+            db.execute("SELECT name FROM containers WHERE name = ? FOR NO KEY UPDATE", (container,))
+        elif not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        names = {row[0] for row in db.execute(
+            "SELECT filename FROM resources WHERE container = ? AND folder = ?", (container, folder)
+        )}
+        stem, extension = os.path.splitext(filename)
+        candidate = filename
+        number = 2
+        while candidate in names:
+            candidate = f"{stem} ({number}){extension}"
+            number += 1
+        return candidate
 
     def _require_permission(self, db, container, digest, *, upload):
         """Lock the membership and grant authorizing a write until the transaction commits."""

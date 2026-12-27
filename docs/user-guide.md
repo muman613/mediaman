@@ -40,6 +40,8 @@ Choose a container tile or select a folder in the tree. Each location shows its 
 
 The desktop client updates the library automatically when a readable container changes. It keeps your current folder open and returns to **All containers** if the folder disappears or you lose access. You can also choose **Refresh** to check immediately.
 
+For the PySide6 picker used by Venice AI Video, install `python -m pip install -e '.[picker]'` on Linux. Choose **Unlock & connect** to use a saved token, or enter the token and choose **Connect and save**. Select a file to see its image or video preview. Check inputs in the order you want them and choose **Use selected**. For an upload, choose a writable container, enter a folder and filename, then select **Choose destination**. [Picker and transfer commands](programmer-guide.md#select-media-from-an-application)
+
 ### Save a token in GNOME Keyring
 
 With GNOME Keyring running in your Linux desktop session, install the optional dependency from the project directory.
@@ -79,6 +81,8 @@ Only the administrator can restore access. Open **Manage** for the disabled user
 In **Upload resource**, enter a folder such as `trips/2026` to place `clip.mp4` at `library/trips/2026/clip.mp4`. Leave **Folder** blank to put the file at `library/clip.mp4`. Existing files start at the root.
 
 Folders appear when you add files and disappear when the last file in that branch is removed. Permissions apply to the whole container. In **Library**, select a container to see its folder filter. Choose a folder to see files directly inside it. Both library views and the resource page show the full path, ID and last modified time in your browser’s time zone.
+
+If the folder already contains `clip.mp4`, a web or API upload uses the first available numbered name, such as `clip (2).mp4`. Each folder has its own sequence.
 
 For a local import, run `mediaman add library clip.mp4 --creator alice --folder trips/2026`. Use `mediaman list-files library` to see the paths, IDs and modification times. Both `list-files` and `catalog` use the time zone of the computer running the CLI and include the offset for the date shown. Local imports use the source file's modification time. Browser and API uploads use the upload time.
 

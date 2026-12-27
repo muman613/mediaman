@@ -4,7 +4,6 @@ import os
 import re
 import secrets
 import sqlite3
-import subprocess
 from datetime import timedelta
 
 import psycopg2
@@ -14,7 +13,7 @@ from flask import (
 
 from .audit import ADMIN, Actor
 from .metadata import MEDIA_TYPES, kind, size_label
-from .poster import midpoint_jpeg
+from .poster import thumbnail
 from .store import _digest, folder_paths
 
 def _name(field):
@@ -184,20 +183,7 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         g.resource = resource
         if kind(resource["media_type"]) != "video":
             abort(404)
-        jpeg = store.video_poster(resource_id)
-        if jpeg is None:
-            try:
-                jpeg = midpoint_jpeg(store.stream(resource_id, 0, resource["size"]))
-            except (OSError, subprocess.TimeoutExpired):
-                abort(503)
-            try:
-                store.cache_video_poster(resource_id, jpeg)
-            except psycopg2.errors.ForeignKeyViolation:
-                # A concurrent deletion can commit while PostgreSQL checks the key.
-                abort(404)
-        if not jpeg:
-            abort(404)
-        return Response(jpeg, mimetype="image/jpeg")
+        return thumbnail(store, resource)
 
     @web.get("/transactions")
     def transactions():
@@ -298,7 +284,7 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         if g.admin:
             resource_id = store.import_media(
                 container, file.filename, file.stream, _name("creator"), description=description,
-                actor=g.actor, folder=folder,
+                actor=g.actor, folder=folder, unique=True,
             )
         else:
             try:
