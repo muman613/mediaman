@@ -64,6 +64,8 @@ The administrator can also run `mediaman move RESOURCE_ID CONTAINER` or `mediama
 
 Sign in with your user token. The library shows public files and resources in containers assigned to your profiles. Search by path or filename, filter by container, folder or type, or switch between grid and list views. Select a file to preview it or download it. Preview support depends on the browser and format. Use the sign-out button beside your name when finished.
 
+The web library refreshes automatically when a readable container changes. During a search or upload, it displays **Library changed** beside the resource count so you can finish your work before choosing **Refresh**.
+
 The library and video player show a still from halfway through the video. MediaMan generates it on first view and saves it for later visits. The library shows a video icon if a still is unavailable.
 
 ## Share one file privately

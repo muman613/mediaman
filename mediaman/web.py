@@ -83,12 +83,12 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
 
         if not g.username:
             session.clear()
-            if request.method == "POST" or request.endpoint in ("web.media", "web.poster"):
+            if request.method == "POST" or request.endpoint in ("web.media", "web.poster", "web.changes"):
                 abort(401)
             return redirect(url_for("web.login"))
         if not g.admin and request.endpoint not in {
             "web.library", "web.detail", "web.media", "web.poster", "web.logout", "web.upload",
-            "web.edit_description", "web.delete", "web.transfer", "web.rename",
+            "web.edit_description", "web.delete", "web.transfer", "web.rename", "web.changes",
         }:
             abort(403)
         return None
@@ -133,9 +133,21 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         targets = {name: containers[name] for name, rights in access.items() if rights["can_upload"]}
         return containers, targets
 
+    @web.get("/changes")
+    def changes():
+        """Wait for a change to the signed-in reader's library."""
+        try:
+            state = app.extensions["container_events"].changes(
+                g.digest, request.args.get("since"), admin=g.admin
+            )
+        except PermissionError:
+            abort(401)
+        return {"revision": state["revision"]}
+
     @web.get("/")
     def library():
         """Browse authorized resources with search, type and container filters."""
+        revision = store.change_state(g.digest, admin=g.admin)["revision"]
         resources = store.browse(g.digest, admin=g.admin)
         directory = store.directory() if g.admin else {}
         containers, targets = container_options(directory)
@@ -160,7 +172,7 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         if category in _MEDIA_TYPES:
             g.access_details["type"] = category
         return render_template(
-            "library.html", resources=matches, types=_MEDIA_TYPES, search=search,
+            "library.html", revision=revision, resources=matches, types=_MEDIA_TYPES, search=search,
             category=category, container=container, containers=containers,
             folder=folder, folders=folders,
             users=directory.get("users", {}),

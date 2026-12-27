@@ -14,6 +14,7 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | --- | --- |
 | `GET /health` | `200` with `{"status":"ok"}`. This checks the HTTP process. |
 | `GET /v1/catalog` | `200` with the caller's username and all readable containers and files. |
+| `GET /v1/changes` | `200` with the caller's current library revision and per-container revisions. |
 | `GET /v1/transactions` | `200` with a JSON array of transaction records for the administrator. |
 | `GET /v1/containers/{container}/resources` | `200` with a JSON object containing the visible resources. |
 | `POST /v1/containers/{container}/resources` | `201` with the new resource ID and a `Location` header. |
@@ -46,6 +47,22 @@ Send `GET /v1/catalog` with a user bearer token to discover containers without k
 ```
 
 Anonymous requests return public containers with `username` set to `null`. Legacy application tokens also return `null` and can discover their granted container with only the files eligible for legacy access. An invalid or revoked credential returns 401. The user directory is available to local operators through `mediaman list-users` and to web administrators.
+
+### Watch container changes
+
+Read the `X-MediaMan-Revision` response header when fetching `GET /v1/catalog`. Send that value as `since` to `GET /v1/changes` with the same bearer token. Omit the token for public containers. The server checks current access on each request and returns 401 for a revoked token.
+
+The response contains a library revision and a map of readable container names to revisions. Treat revisions as opaque strings. When the library revision changes, fetch the catalog again and use its new header. To watch a subset, compare the corresponding entries in the map. A missing entry means the caller no longer has access to that container.
+
+The server holds a matching request for up to 20 seconds and returns as soon as the caller's library changes. While readers are waiting, each server process checks a single database revision every 100 milliseconds. It rechecks permissions after a commit and keeps waiting if the reader's view is unchanged. This works for CLI, browser and API writes independently of Mosquitto.
+
+Start the next request immediately after a timeout. If the server returns an unchanged revision immediately because all waiting slots are busy, allow 250 milliseconds between requests. Omitting `since` returns the current map immediately.
+
+Compose starts Mosquitto on an internal network. For a standalone server, set `MEDIAMAN_MQTT_HOST` to a trusted private broker and optionally set `MEDIAMAN_MQTT_PORT` (default 1883). The broker accepts anonymous connections on the private network. Use the HTTPS endpoint for user access.
+
+MediaMan publishes to `mediaman/containers/<name>/changed` with QoS 1 and a JSON payload containing a `revision` string. Trusted services can subscribe to `mediaman/containers/+/changed` for all containers. The MQTT revision identifies the committed change. HTTP revisions also account for the reader's effective permissions.
+
+Container creation, grant changes, imports, uploads, renames, description edits and deletions mark a container as changed. A move marks both containers and a copy marks the destination. The database keeps the latest pending revision per container until the broker acknowledges it. Rapid changes can share one notification and retries can deliver duplicates. Refresh from the catalog after reconnecting.
 
 ### Upload a resource
 
@@ -207,6 +224,8 @@ Each operation opens a database connection. PostgreSQL uses psycopg2 and SQLite 
 | Table | Purpose |
 | --- | --- |
 | `containers` | Container name and public flag |
+| `container_changes` | Latest revision and pending MQTT publication flag per container |
+| `library_revision` | Single revision updated with container and access changes to wake waiting readers |
 | `container_permissions` | Container and profile pairs that grant read access and optional upload and management rights |
 | `resources` | ID, container, relative folder, current filename, media type and size |
 | `transaction_log` | UTC time, actor, action, resource snapshot, optional copy ID and JSON details |

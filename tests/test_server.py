@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from email.message import Message
@@ -33,6 +34,7 @@ def sqlite_backend(monkeypatch):
     monkeypatch.delenv("MEDIAMAN_DATABASE_URL", raising=False)
     monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("MEDIAMAN_URL", raising=False)
+    monkeypatch.delenv("MEDIAMAN_MQTT_HOST", raising=False)
 
 
 @pytest.fixture
@@ -720,6 +722,7 @@ def test_transaction_pagination_and_rollback(tmp_path, backend, monkeypatch):
     assert [entry["action"] for entry in older] == ["create_user", "create_container"]
 
     original = audit.record
+    pending = [dict(row) for row in store.pending_changes()]
 
     def fail_after_insert(*args, **kwargs):
         original(*args, **kwargs)
@@ -730,6 +733,85 @@ def test_transaction_pagination_and_rollback(tmp_path, backend, monkeypatch):
         store.delete_resource(resource_id)
     assert store.browse(b"", admin=True)[0]["filename"] == "new.txt"
     assert store.transactions(resource_id=resource_id)[0]["action"] == "rename"
+    assert [dict(row) for row in store.pending_changes()] == pending
+
+
+def test_container_changes(tmp_path, backend):
+    """Filter changes by current access and preserve updates racing a broker acknowledgment."""
+    store = Store(tmp_path)
+    store.create("private")
+    store.create("public", public=True)
+    store.create_user("alice")
+    store.create_profile("readers")
+    store.assign("alice", "readers")
+    store.allow("private", "readers")
+    headers = _bearer(store.issue_token("alice"))
+    client = create_app(store).test_client()
+    url = "/v1/changes"
+    anonymous = client.get(url).json
+    assert set(anonymous["containers"]) == {"public"}
+    initial = client.get(url, headers=headers).json
+    assert set(initial["containers"]) == {"private", "public"}
+    assert client.get("/v1/catalog", headers=headers).headers["X-MediaMan-Revision"] == initial["revision"]
+    assert client.get(url, headers=_bearer("invalid")).status_code == 401
+    assert client.get("/changes").status_code == 401
+
+    for row in store.pending_changes():
+        store.acknowledge_change(row["container"], row["revision"])
+    resource = store.import_media("private", "file.txt", BytesIO(b"file"), "alice")
+    old = store.pending_changes()[0]
+    store.rename_resource(resource, "renamed.txt")
+    store.acknowledge_change("private", old["revision"])
+    assert store.pending_changes()[0]["revision"] != old["revision"]
+    assert client.get(url).json == anonymous
+    assert client.get(url, headers=headers).json["revision"] != initial["revision"]
+
+    store.acknowledge_change(**dict(store.pending_changes()[0]))
+    store.transfer_resource(resource, "public", copy=True)
+    assert [row["container"] for row in store.pending_changes()] == ["public"]
+    store.acknowledge_change(**dict(store.pending_changes()[0]))
+    store.transfer_resource(resource, "public", copy=False)
+    assert {row["container"] for row in store.pending_changes()} == {"private", "public"}
+    store.unassign("alice", "readers")
+    assert client.get(url, headers=headers).json == client.get(url).json
+    store.revoke_token("alice")
+    assert client.get(url, headers=headers).status_code == 401
+
+
+def test_live_changes_without_broker(tmp_path, backend):
+    """Wake a waiting reader after a separate writer commits, even without MQTT."""
+    store = Store(tmp_path)
+    store.create("private")
+    store.create_user("alice")
+    store.create_profile("readers")
+    store.assign("alice", "readers")
+    store.allow("private", "readers")
+    headers = _bearer(store.issue_token("alice"))
+    app = create_app(store)
+    events = app.extensions["container_events"]
+    client = app.test_client()
+    revision = client.get("/v1/catalog", headers=headers).headers["X-MediaMan-Revision"]
+    url = "/v1/changes?since=" + revision
+    writer = Store(tmp_path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.get, url, headers=headers)
+        with events.condition:
+            assert events.condition.wait_for(lambda: events.generation > 0, timeout=2)
+            generation = events.generation
+        writer.create("hidden")
+        with events.condition:
+            assert events.condition.wait_for(lambda: events.generation > generation, timeout=2)
+        assert not pending.done()
+        writer.import_media("private", "note.txt", BytesIO(b"note"), "alice")
+        response = pending.result(timeout=2)
+        assert response.json["revision"] != revision
+        assert set(response.json["containers"]) == {"private"}
+        pending = pool.submit(client.get, "/v1/changes?since=" + response.json["revision"],
+                              headers=headers)
+        with events.condition:
+            assert events.condition.wait_for(lambda: events.waiting, timeout=2)
+        writer.unassign("alice", "readers")
+        assert pending.result(timeout=2).json["containers"] == {}
 
 
 def test_private_container(tmp_path, backend):
@@ -1063,11 +1145,13 @@ def test_legacy_catalog(tmp_path):
     entry = Store(tmp_path).transactions(resource_id="old")[0]
     assert entry["actor_kind"] == "legacy" and entry["actor"] == "app"
     assert json.loads(_run(tmp_path, "permissions", "library"))["legacy_clients"] == ["app"]
+    changes = client.get("/v1/changes", headers=headers).json
     _run(tmp_path, "user-add", "author")
     source = tmp_path / "new.txt"
     source.write_bytes(b"new")
     new = _run(tmp_path, "add", "library", str(source), "--creator", "author", "--folder", "hidden")
     assert client.get(f"{base}/{new}", headers=headers).status_code == 404
+    assert client.get("/v1/changes", headers=headers).json == changes
     listing = client.get(base, headers=headers).json
     assert listing["folders"] == []
     resources = listing["resources"]
