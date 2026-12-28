@@ -2,8 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
-import click
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFormLayout, QLabel, QLineEdit, QListWidget,
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import (
 from . import credentials
 from .client import read_catalog, read_thumbnail, server_origin
 from .metadata import kind, properties_label, size_label
+from .qt import watch_future
 from .store import _media_type, _validate_folder
 
 
@@ -115,26 +115,6 @@ class Picker(QDialog):
         layout.addWidget(self.confirm, alignment=Qt.AlignRight)
         self.pages.addWidget(page)
 
-    def _watch(self, future, complete, failed):
-        """Poll the future on the Qt thread, discarding callbacks after the dialog closes."""
-        timer = QTimer(self)
-
-        def poll():
-            if not future.done():
-                return
-            timer.stop()
-            timer.deleteLater()
-            if future.cancelled():
-                return
-            try:
-                result = future.result()
-            except (click.ClickException, ValueError, KeyError, TypeError, OSError) as error:
-                failed(str(error))
-            else:
-                complete(result)
-        timer.timeout.connect(poll)
-        timer.start(50)
-
     def connect_library(self, save):
         """Authenticate with a saved token or verify and save a newly entered token."""
         url = self.server.text().strip()
@@ -161,9 +141,9 @@ class Picker(QDialog):
 
         def failed(message):
             self.pages.setEnabled(True)
-            self.status.setText(message)
+            self.status.setText(str(message))
 
-        self._watch(self.pool.submit(read), connected, failed)
+        watch_future(self, self.pool.submit(read), connected, failed)
 
     def show_catalog(self, catalog):
         """Populate the tree, omitting read-only containers for an output selection."""
@@ -276,9 +256,9 @@ class Picker(QDialog):
         def failed(message):
             if self.preview_request is future:
                 self.image.setText("Preview unavailable")
-                self.image.setToolTip(message)
+                self.image.setToolTip(str(message))
 
-        self._watch(future, loaded, failed)
+        watch_future(self, future, loaded, failed)
 
     def confirm_selection(self):
         """Return the chosen references, including the filename requested for a new upload."""

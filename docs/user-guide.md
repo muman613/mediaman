@@ -37,7 +37,7 @@ When using `MEDIAMAN_TOKEN` or running `mediaman transactions`, specify the serv
 
 ## Browse with the desktop client
 
-Install MediaMan on your computer and use Python with Tkinter. On Ubuntu, the system Python package is `python3-tk`. The desktop client uses the server's HTTP API and needs no local catalog.
+Install the PySide6 browser and picker with `python -m pip install -e '.[picker]'` from the project directory. The desktop client uses the server's HTTP API and needs no local catalog.
 
 ```bash
 # Open the desktop client for a local development server.
@@ -51,19 +51,21 @@ Use the address on the server's certificate. For the Pi, follow the [certificate
 
 Enter your user token and choose **Connect**. You can also prefill the server and token with `MEDIAMAN_URL` and `MEDIAMAN_TOKEN`. The client keeps the session token in memory until you sign out or close the window. On Linux, you can [save a token in GNOME Keyring](#save-a-token-in-gnome-keyring).
 
-Choose a container tile or select a folder in the tree. Each location shows its immediate folders and files. Use **Up** or Backspace to go back one level. Select a file to see its path, ID, size, creator, modification time and description. Choose **Download** to save that file. If two files share a path, check their IDs to distinguish them.
+Double-click a container or folder tile to open it, or select a folder in the tree. Use **Up** or Backspace to go back one level. Hover over a folder to see how many folders and files it contains directly.
+
+The browser shows thumbnails for images and videos when the server can generate them. Hover over a file to see its path, size, creator, modification time, description and available media properties. If two files share a path, check their IDs to distinguish them.
+
+Double-click a file to download a read-only copy to a private directory under `/tmp` and open it with your desktop's default application. MediaMan removes these copies when you sign out or close the browser.
+
+Right-click a file and choose **Download** to save a permanent copy. The browser remembers the last successful download directory across sessions. With **Edit & delete** permission, the menu also offers **Delete**. Check the path and ID before confirming removal from the server.
 
 The desktop client updates the library automatically when a readable container changes. It keeps your current folder open and returns to **All containers** if the folder disappears or you lose access. You can also choose **Refresh** to check immediately.
 
-For the PySide6 picker used by Venice AI Video, install `python -m pip install -e '.[picker]'` on Linux. Choose **Unlock & connect** to use a saved token, or enter the token and choose **Connect and save**. Select a file to see its image or video preview. Check inputs in the order you want them and choose **Use selected**. For an upload, choose a writable container, enter a folder and filename, then select **Choose destination**. [Picker and transfer commands](programmer-guide.md#select-media-from-an-application)
+For the PySide6 picker used by Venice AI Video, choose **Unlock & connect** to use a saved token, or enter the token and choose **Connect and save**. Select a file to see its image or video preview. Check inputs in the order you want them and choose **Use selected**. For an upload, choose a writable container, enter a folder and filename, then select **Choose destination**. [Picker and transfer commands](programmer-guide.md#select-media-from-an-application)
 
 ### Save a token in GNOME Keyring
 
-With GNOME Keyring running in your Linux desktop session, install the optional dependency from the project directory.
-
-```bash
-python -m pip install -e '.[keyring]'
-```
+The `picker` extra includes GNOME Keyring support on Linux. Start GNOME Keyring in your desktop session.
 
 1. In the desktop client, enter the server and user token. Select **Save in GNOME Keyring**, then **Connect**. MediaMan verifies the token with that server before saving it.
 2. The first time, choose a nonempty password in the GNOME prompt for **MediaMan Access Tokens**. MediaMan locks the collection after each operation.

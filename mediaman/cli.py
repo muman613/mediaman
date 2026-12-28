@@ -191,7 +191,7 @@ def browser(url, ca_file, pick, kind, extension, limit, filename, location):
     try:
         from .browser import launch
     except ImportError as error:
-        raise click.ClickException("The desktop browser requires Python with Tkinter.") from error
+        raise click.ClickException("Install MediaMan with the picker extra to use PySide6.") from error
     token = os.getenv("MEDIAMAN_TOKEN", "")
     if token:
         _check_credential_destination(url)
