@@ -13,33 +13,9 @@ from flask import (
 )
 
 from .audit import ADMIN, Actor
+from .metadata import MEDIA_TYPES, kind, size_label
 from .poster import midpoint_jpeg
 from .store import _digest, folder_paths
-
-_MEDIA_TYPES = {
-    "video": "Video", "audio": "Audio", "image": "Image",
-    "document": "Document", "file": "Other",
-}
-
-
-def _kind(media_type):
-    category = media_type.split("/", 1)[0]
-    if category in ("video", "audio", "image"):
-        return category
-    if category == "text" or media_type.startswith((
-        "application/pdf", "application/msword", "application/vnd.ms-",
-        "application/vnd.openxmlformats-officedocument", "application/vnd.oasis.opendocument",
-    )):
-        return "document"
-    return "file"
-
-
-def _size(size):
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{size} B"
-        size /= 1024
-
 
 def _name(field):
     value = request.form.get(field, "").strip()
@@ -62,8 +38,8 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
         SESSION_REFRESH_EACH_REQUEST=False,
     )
-    app.jinja_env.filters["size"] = _size
-    app.jinja_env.filters["kind"] = _kind
+    app.jinja_env.filters["size"] = size_label
+    app.jinja_env.filters["kind"] = kind
 
     @web.before_request
     def authenticate():
@@ -163,16 +139,16 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         matches = [
             r for r in resources
             if (folder is None or r["folder"] == folder)
-            and (not category or _kind(r["media_type"]) == category)
+            and (not category or kind(r["media_type"]) == category)
             and search.casefold() in r["path"].casefold()
         ]
         g.access_details = {"count": len(matches)}
         if container in containers:
             g.resource = {"container": container}
-        if category in _MEDIA_TYPES:
+        if category in MEDIA_TYPES:
             g.access_details["type"] = category
         return render_template(
-            "library.html", revision=revision, resources=matches, types=_MEDIA_TYPES, search=search,
+            "library.html", revision=revision, resources=matches, types=MEDIA_TYPES, search=search,
             category=category, container=container, containers=containers,
             folder=folder, folders=folders,
             users=directory.get("users", {}),
@@ -206,7 +182,7 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
         """Serve a video still under the same access rules as playback."""
         resource = resource_for_browser(resource_id)
         g.resource = resource
-        if _kind(resource["media_type"]) != "video":
+        if kind(resource["media_type"]) != "video":
             abort(404)
         jpeg = store.video_poster(resource_id)
         if jpeg is None:

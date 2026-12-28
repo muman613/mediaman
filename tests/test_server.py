@@ -15,6 +15,7 @@ from datetime import datetime
 from email.message import Message
 from uuid import uuid4
 
+import click
 import psycopg2
 import pytest
 from click.testing import CliRunner
@@ -22,6 +23,7 @@ from click.testing import CliRunner
 from mediaman import audit
 from mediaman.api import create_app
 from mediaman.cli import _commands
+from mediaman.client import download_resource, read_catalog
 from mediaman.store import Store
 
 _TEST_URL = os.getenv("MEDIAMAN_TEST_DATABASE_URL")
@@ -601,6 +603,49 @@ def test_transaction_csv(tmp_path, backend):
     assert api.data == response.data
     empty = client.get("/transactions?format=csv&actor=missing")
     assert empty.text == response.text.splitlines()[0] + "\r\n"
+
+
+def test_desktop_client(tmp_path, monkeypatch):
+    """Keep remote tokens on HTTPS and publish a download only after it completes."""
+    url = "https://media.example"
+    token = "reader-token"
+    output = tmp_path / "notes.txt"
+    output.write_bytes(b"previous")
+    with pytest.raises(click.BadParameter, match="HTTPS"):
+        read_catalog("http://media.example", token, require_tls=True)
+
+    class Connection:
+        """Return a catalog followed by an interrupted file transfer."""
+
+        def __init__(self, host, port, timeout):
+            assert host == "media.example"
+
+        def request(self, method, path, headers):
+            """Check that both requests use the same bearer token."""
+            assert method == "GET" and headers["Authorization"] == "Bearer " + token
+            self.path = path
+
+        def getresponse(self):
+            """Return a catalog or a partial download with missing bytes."""
+            if self.path == "/v1/catalog":
+                response = BytesIO(b'{"username":"alice","containers":{}}')
+                response.length = 0
+            else:
+                assert self.path == "/v1/resources/abc"
+                response = BytesIO(b"partial")
+                response.length = 8
+            response.status = 200
+            return response
+
+        def close(self):
+            """Release the mock connection."""
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    assert read_catalog(url, token, require_tls=True)["username"] == "alice"
+    with pytest.raises(click.ClickException, match="Incomplete"):
+        download_resource(url, token, "abc", output)
+    assert output.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_transaction_cli(tmp_path, monkeypatch):

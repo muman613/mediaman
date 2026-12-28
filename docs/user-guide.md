@@ -20,6 +20,40 @@ mediaman --help
 
 In a new terminal, return to the project directory and run `source .venv/bin/activate` before using the CLI.
 
+## Browse with the desktop client
+
+Install MediaMan on your computer and use Python with Tkinter. On Ubuntu, the system Python package is `python3-tk`. The desktop client uses the server's HTTP API and needs no local catalog.
+
+```bash
+# Open the desktop client for a local development server.
+mediaman browser
+
+# For a Raspberry Pi with a private HTTPS certificate, use its trusted root certificate.
+mediaman browser --url https://192.168.1.50 --ca-file mediaman-root.crt
+```
+
+Use the address on the server's certificate. For the Pi, follow the [certificate verification steps](raspberry-pi.md#verify-the-certificate-and-sign-in) first. If your computer already trusts the certificate, omit `--ca-file`. Remote connections require HTTPS.
+
+Enter your user token and choose **Connect**. You can also prefill the server and token with `MEDIAMAN_URL` and `MEDIAMAN_TOKEN`. The client keeps the session token in memory until you sign out or close the window. On Linux, you can [save a token in GNOME Keyring](#save-a-token-in-gnome-keyring).
+
+Choose a container tile or select a folder in the tree. Each location shows its immediate folders and files. Use **Up** or Backspace to go back one level. Select a file to see its path, ID, size, creator, modification time and description. Choose **Download** to save that file. If two files share a path, check their IDs to distinguish them.
+
+The desktop client updates the library automatically when a readable container changes. It keeps your current folder open and returns to **All containers** if the folder disappears or you lose access. You can also choose **Refresh** to check immediately.
+
+### Save a token in GNOME Keyring
+
+With GNOME Keyring running in your Linux desktop session, install the optional dependency from the project directory.
+
+```bash
+python -m pip install -e '.[keyring]'
+```
+
+1. In the desktop client, enter the server and user token. Select **Save in GNOME Keyring**, then **Connect**. MediaMan verifies the token with that server before saving it.
+2. The first time, choose a nonempty password in the GNOME prompt for **MediaMan Access Tokens**. MediaMan locks the collection after each operation.
+3. To reconnect, enter the same server address and select **Unlock & connect**. Enter the keyring password in the system prompt. MediaMan retrieves the token directly and keeps the token field empty.
+
+Each server has one saved token. Saving a replacement overwrites that server's previous token. **Sign out** clears the active session and keeps the saved token. To remove it, select **Forget token** on the sign-in screen and confirm the server address. This removes the local copy. To revoke access on the server, use the account controls.
+
 ## Use the web interface
 
 Start the server with `mediaman --backend sqlite serve` for SQLite or `mediaman serve` for PostgreSQL. Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/). For a different port, update the address to match `--port`. The administrator key appears in the terminal at startup unless the operator configured `MEDIAMAN_ADMIN_TOKEN`. A generated key lasts until the server stops. Keep this key private because it gives access to every file and account.
