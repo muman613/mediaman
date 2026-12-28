@@ -6,6 +6,11 @@ MEDIA_TYPES = {
 }
 
 
+def properties_label(item):
+    """Display the compact catalog properties in client listings."""
+    return " · ".join(f"{key} {value}" for key, value in item.get("properties", {}).items())
+
+
 def kind(media_type):
     """Group a MIME type into a library category."""
     category = media_type.split("/", 1)[0]

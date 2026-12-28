@@ -777,6 +777,31 @@ def test_client_config(tmp_path, monkeypatch):
     assert "User" in _run(tmp_path, "list-users")
 
 
+def test_listing_properties(tmp_path, monkeypatch):
+    """Show the same compact properties for local and keyring listings, including mixed catalogs."""
+    monkeypatch.chdir(tmp_path)
+    resource = {
+        "path": "library/clip.mkv", "size": 100, "creator": "alice", "last_modified": "2026-01-01T00:00:00Z",
+        "media_type": "video/x-matroska", "id": "clip", "description": "",
+        "properties": {"Duration": "0:00:02.000", "Tracks": 3},
+    }
+    files = [resource, dict(resource, path="library/other.mkv", id="other")]
+    del files[1]["properties"]
+    monkeypatch.setattr(Store, "list_files", lambda store, container: files)
+    monkeypatch.setattr(credentials, "read_token", lambda url: "saved-token")
+    monkeypatch.setattr("mediaman.cli.read_catalog", lambda *args, **kwargs: {
+        "containers": {"library": {"resources": files}},
+    })
+    for options in ([], ["--keyring"]):
+        header, _, clip, other = _run(tmp_path, "list-files", *options).splitlines()
+        assert header.endswith("Properties")
+        assert clip.endswith("Duration 0:00:02.000 · Tracks 3")
+        assert other.endswith("-")
+        entries = json.loads(_run(tmp_path, "list-files", *options, "--json"))
+        assert entries[0]["properties"] == resource["properties"]
+        assert "properties" not in entries[1]
+
+
 def test_credential_destinations(tmp_path, monkeypatch):
     """Reject untrusted destinations before opening a connection or prompting for a key."""
     monkeypatch.chdir(tmp_path)

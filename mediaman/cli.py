@@ -23,7 +23,7 @@ from .client import (
     download_resource, localize_file_times, read_catalog, save_response, server_origin, server_response,
     upload_resource,
 )
-from .metadata import MEDIA_TYPES
+from .metadata import MEDIA_TYPES, properties_label
 from .store import Store
 
 
@@ -323,9 +323,9 @@ def list_files(open_store, container, keyring, url, ca_file, as_json):
         localize_file_times(files)
     if as_json:
         return click.echo(json.dumps(files, indent=2))
-    _table(("Path", "Bytes", "Creator", "Modified", "Media type", "ID", "Description"), (
+    _table(("Path", "Bytes", "Creator", "Modified", "Media type", "ID", "Description", "Properties"), (
         (item["path"], item["size"], item["creator"], item["last_modified"], item["media_type"],
-         item["id"], item["description"])
+         item["id"], item["description"], properties_label(item))
         for item in files
     ))
 
