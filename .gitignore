@@ -9,3 +9,4 @@ dist/
 .env
 *.crt
 .mediaman/
+.mediaman.conf
