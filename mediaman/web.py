@@ -12,8 +12,9 @@ from flask import (
     Blueprint, Response, abort, flash, g, redirect, render_template, request, session, url_for,
 )
 
+from .audit import ADMIN, Actor
 from .poster import midpoint_jpeg
-from .store import _digest
+from .store import _digest, folder_paths
 
 _MEDIA_TYPES = {
     "video": "Video", "audio": "Audio", "image": "Image",
@@ -49,10 +50,9 @@ def _name(field):
     return value
 
 
-def register_web(app, store, serve_media, admin_key):
+def register_web(app, store, serve_media, admin_digest, export_csv):
     """Register the signed browser session, library and management routes."""
     web = Blueprint("web", __name__)
-    admin_key = admin_key or os.getenv("MEDIAMAN_ADMIN_TOKEN")
     app.config.update(
         SECRET_KEY=os.getenv("MEDIAMAN_SESSION_KEY") or secrets.token_hex(32),
         SESSION_COOKIE_NAME="mediaman_session",
@@ -68,6 +68,12 @@ def register_web(app, store, serve_media, admin_key):
     @web.before_request
     def authenticate():
         """Validate all form submissions and recheck reader credentials on every request."""
+        if request.endpoint != "web.login":
+            g.admin = bool(admin_digest and session.get("admin") == admin_digest.hex())
+            g.digest = bytes.fromhex(session.get("reader", ""))
+            g.username = ADMIN.name if g.admin else store.identify(g.digest)
+            if g.username:
+                g.actor = ADMIN if g.admin else Actor(g.username, "user", "web")
         if request.method == "POST":
             csrf = request.form.get("csrf", "")
             if not csrf.isascii() or not secrets.compare_digest(csrf, session.get("csrf", "-")):
@@ -75,9 +81,6 @@ def register_web(app, store, serve_media, admin_key):
         if request.endpoint == "web.login":
             return None
 
-        g.admin = bool(admin_key and session.get("admin") == _digest(admin_key).hex())
-        g.digest = bytes.fromhex(session.get("reader", ""))
-        g.username = "Administrator" if g.admin else store.identify(g.digest)
         if not g.username:
             session.clear()
             if request.method == "POST" or request.endpoint in ("web.media", "web.poster"):
@@ -85,7 +88,7 @@ def register_web(app, store, serve_media, admin_key):
             return redirect(url_for("web.login"))
         if not g.admin and request.endpoint not in {
             "web.library", "web.detail", "web.media", "web.poster", "web.logout", "web.upload",
-            "web.edit_description", "web.delete", "web.transfer",
+            "web.edit_description", "web.delete", "web.transfer", "web.rename",
         }:
             abort(403)
         return None
@@ -97,10 +100,12 @@ def register_web(app, store, serve_media, admin_key):
         if request.method == "POST":
             token = request.form.get("token", "").strip()
             digest = _digest(token)
-            if admin_key and secrets.compare_digest(digest, _digest(admin_key)):
+            if admin_digest and secrets.compare_digest(digest, admin_digest):
                 identity = {"admin": digest.hex()}
-            elif store.identify(digest):
+                g.actor = ADMIN
+            elif username := store.identify(digest):
                 identity = {"reader": digest.hex()}
+                g.actor = Actor(username, "user", "web")
             else:
                 identity = None
             if identity:
@@ -108,6 +113,7 @@ def register_web(app, store, serve_media, admin_key):
                 session.update(identity, csrf=secrets.token_urlsafe(32), permanent=True)
                 return redirect(url_for("web.library"), code=303)
             error = "This key or token is invalid. Check it and try again."
+            g.action = "login_failed"
         session.setdefault("csrf", secrets.token_urlsafe(32))
         return render_template("login.html", error=error)
 
@@ -136,15 +142,27 @@ def register_web(app, store, serve_media, admin_key):
         search = request.args.get("q", "").strip()
         category = request.args.get("type", "")
         container = request.args.get("container", "")
+        if container:
+            resources = [r for r in resources if r["container"] == container]
+        folders = folder_paths(resources) if container else []
+        folder = request.args.get("folder") if container else None
+        if folder and folder not in folders:
+            folder = None
         matches = [
             r for r in resources
-            if (not container or r["container"] == container)
+            if (folder is None or r["folder"] == folder)
             and (not category or _kind(r["media_type"]) == category)
-            and search.casefold() in r["filename"].casefold()
+            and search.casefold() in r["path"].casefold()
         ]
+        g.access_details = {"count": len(matches)}
+        if container in containers:
+            g.resource = {"container": container}
+        if category in _MEDIA_TYPES:
+            g.access_details["type"] = category
         return render_template(
             "library.html", resources=matches, types=_MEDIA_TYPES, search=search,
             category=category, container=container, containers=containers,
+            folder=folder, folders=folders,
             users=directory.get("users", {}),
             upload_targets=targets,
         )
@@ -159,10 +177,11 @@ def register_web(app, store, serve_media, admin_key):
     def detail(resource_id):
         """Display the resource and the actions allowed by the user's profiles."""
         resource = resource_for_browser(resource_id)
+        g.resource = resource
+        g.action = "view_details"
         targets = {}
         if g.admin or resource["can_manage"]:
             _, targets = container_options()
-            targets.pop(resource["container"], None)
         return render_template("detail.html", resource=resource, targets=targets)
 
     @web.get("/media/<resource_id>")
@@ -174,6 +193,7 @@ def register_web(app, store, serve_media, admin_key):
     def poster(resource_id):
         """Serve a video still under the same access rules as playback."""
         resource = resource_for_browser(resource_id)
+        g.resource = resource
         if _kind(resource["media_type"]) != "video":
             abort(404)
         jpeg = store.video_poster(resource_id)
@@ -191,29 +211,42 @@ def register_web(app, store, serve_media, admin_key):
             abort(404)
         return Response(jpeg, mimetype="image/jpeg")
 
+    @web.get("/transactions")
+    def transactions():
+        """Show administrator-only history with stable pagination during new activity."""
+        filters = {key: request.args.get(key, "").strip() for key in ("actor", "resource_id")}
+        if request.args.get("format") == "csv":
+            return export_csv(**filters)
+        entries = store.transactions(**filters, before=request.args.get("before", ""), limit=51)
+        return render_template(
+            "transactions.html", section="transactions", entries=entries[:50],
+            has_more=len(entries) > 50, filters=filters,
+        )
+
     @web.get("/users", defaults={"section": "users"})
     @web.get("/profiles", defaults={"section": "profiles"})
     @web.get("/containers", defaults={"section": "containers"})
     def directory(section):
         """Show the selected administrative directory."""
+        g.access_details = {"section": section}
         return render_template("directory.html", section=section, **store.directory())
 
     @web.post("/users")
     def add_user():
         """Register a reader account."""
-        store.create_user(_name("username"))
+        store.create_user(_name("username"), actor=g.actor)
         return saved("User created.", "directory", section="users")
 
     @web.post("/profiles")
     def add_profile():
         """Create an empty access profile."""
-        store.create_profile(_name("profile"))
+        store.create_profile(_name("profile"), actor=g.actor)
         return saved("Profile created.", "directory", section="profiles")
 
     @web.post("/containers")
     def add_container():
         """Create a private or explicitly public container."""
-        store.create(_name("container"), request.form.get("visibility") == "public")
+        store.create(_name("container"), request.form.get("visibility") == "public", actor=g.actor)
         return saved("Container created.", "directory", section="containers")
 
     @web.post("/containers/<container>/permissions")
@@ -221,11 +254,11 @@ def register_web(app, store, serve_media, admin_key):
         """Set or withdraw a profile's permissions for the whole container."""
         profile = _name("profile")
         if request.form.get("remove"):
-            store.deny(container, profile)
+            store.deny(container, profile, actor=g.actor)
         else:
             store.allow(
                 container, profile, upload=request.form.get("upload") == "1",
-                manage=request.form.get("manage") == "1",
+                manage=request.form.get("manage") == "1", actor=g.actor,
             )
         return saved("Permissions updated.", "directory", section="containers")
 
@@ -234,24 +267,35 @@ def register_web(app, store, serve_media, admin_key):
         """Add or remove a reader's membership in one profile."""
         profile = _name("profile")
         if request.form.get("remove"):
-            store.unassign(username, profile)
+            store.unassign(username, profile, actor=g.actor)
         else:
-            store.assign(username, profile)
+            store.assign(username, profile, actor=g.actor)
         return saved("Membership updated.", "directory", section="users")
+
+    @web.post("/users/<username>/access")
+    def user_access(username):
+        """Let the administrator disable or restore a user's access."""
+        action = request.form.get("action")
+        if action not in ("disable", "enable"):
+            raise ValueError("Choose whether to disable or enable access.")
+        store.set_user_disabled(username, action == "disable", actor=g.actor)
+        message = "Access disabled." if action == "disable" else "Access enabled."
+        return saved(message, "directory", section="users")
 
     @web.post("/users/<username>/delete")
     def delete_user(username):
         """Delete an account with no retained creator records."""
-        store.delete_user(username)
+        store.delete_user(username, actor=g.actor)
         return saved("User deleted.", "directory", section="users")
 
     @web.post("/users/<username>/token")
     def token(username):
         """Issue a token once or revoke the active credential."""
         if request.form.get("revoke"):
-            store.revoke_token(username)
+            store.revoke_token(username, actor=g.actor)
             return saved("Token revoked.", "directory", section="users")
-        return render_template("token.html", username=username, token=store.issue_token(username))
+        issued = store.issue_token(username, actor=g.actor)
+        return render_template("token.html", username=username, token=issued)
 
     @web.post("/resources")
     def upload():
@@ -260,26 +304,43 @@ def register_web(app, store, serve_media, admin_key):
         if not file or not file.filename:
             raise ValueError("Select a file to upload.")
         container = _name("container")
+        g.resource = {"container": container, "filename": file.filename}
         description = request.form.get("description", "")
+        folder = request.form.get("folder", "")
         if g.admin:
             resource_id = store.import_media(
-                container, file.filename, file.stream, _name("creator"), description=description
+                container, file.filename, file.stream, _name("creator"), description=description,
+                actor=g.actor, folder=folder,
             )
         else:
             try:
                 resource_id = store.user_upload(
-                    container, file.filename, file.stream, g.digest, description=description
+                    container, file.filename, file.stream, g.digest, description=description,
+                    channel="web", folder=folder,
                 )
             except PermissionError:
                 abort(403)
         return saved("Resource uploaded.", "detail", resource_id=resource_id)
+
+    @web.post("/resources/<resource_id>/rename")
+    def rename(resource_id):
+        """Change the filename under the same permission as description edits."""
+        try:
+            store.rename_resource(
+                resource_id, request.form["filename"], digest=None if g.admin else g.digest,
+                actor=g.actor,
+            )
+        except PermissionError:
+            abort(403)
+        return saved("Resource renamed.", "detail", resource_id=resource_id)
 
     @web.post("/resources/<resource_id>/description")
     def edit_description(resource_id):
         """Save a description for a resource the signed-in user can manage."""
         try:
             store.edit_description(
-                resource_id, request.form["description"], digest=None if g.admin else g.digest
+                resource_id, request.form["description"], digest=None if g.admin else g.digest,
+                actor=g.actor,
             )
         except PermissionError:
             abort(403)
@@ -291,10 +352,12 @@ def register_web(app, store, serve_media, admin_key):
         action = request.form.get("action")
         if action not in ("move", "copy"):
             abort(400)
+        g.action = action
         try:
             target_id = store.transfer_resource(
                 resource_id, _name("container"), copy=action == "copy",
-                digest=None if g.admin else g.digest,
+                digest=None if g.admin else g.digest, actor=g.actor,
+                folder=request.form.get("folder", ""),
             )
         except PermissionError:
             abort(403)
@@ -305,7 +368,7 @@ def register_web(app, store, serve_media, admin_key):
     def delete(resource_id):
         """Delete an explicitly confirmed resource and its associated data."""
         try:
-            store.delete_resource(resource_id, digest=None if g.admin else g.digest)
+            store.delete_resource(resource_id, digest=None if g.admin else g.digest, actor=g.actor)
         except PermissionError:
             abort(403)
         return saved("Resource deleted.", "library")

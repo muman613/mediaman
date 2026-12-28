@@ -30,20 +30,35 @@
       {% if resource.description %}
       <dt>Description</dt><dd class="description">{{ resource.description }}</dd>
       {% endif %}
-      <dt>Container</dt><dd>{{ resource.container }}</dd>
+      <dt>Path</dt><dd><a href="{{ url_for('web.library', container=resource.container, folder=resource.folder) }}">{{ resource.path }}</a></dd>
+      <dt>Last modified</dt><dd>{{ modified_time(resource.last_modified) }}</dd>
       <dt>Visibility</dt><dd>{{ 'Public' if resource.public else 'Private' }}</dd>
       <dt>Creator</dt><dd>{{ resource.creator or 'Unknown' }}</dd>
       <dt>Size</dt><dd>{{ resource.size|size }}</dd>
       <dt>Media type</dt><dd>{{ resource.media_type }}</dd>
       <dt>Resource ID</dt><dd class="resource-id">{{ resource.id }}</dd>
+      {% if g.admin %}
+      <dt>History</dt><dd><a href="{{ url_for('web.transactions', resource_id=resource.id) }}">View transactions</a></dd>
+      {% endif %}
     </dl>
     {% if g.admin or resource.can_manage %}
     <div class="actions">
+      <button data-open="rename">Rename</button>
       <button data-open="description">{{ icon('pencil') }}Edit description</button>
       {% if targets %}
       <button data-open="transfer">Move or copy</button>
       {% endif %}
     </div>
+    <dialog id="rename">
+      <header><h2>Rename resource</h2>{{ close() }}</header>
+      <form method="post" class="stack" action="{{ url_for('web.rename', resource_id=resource.id) }}">
+        {{ csrf() }}
+        <label>Filename
+          <input name="filename" value="{{ resource.filename }}" required autofocus>
+        </label>
+        <button class="primary">Save filename</button>
+      </form>
+    </dialog>
     {% if targets %}
     <dialog id="transfer">
       <header><h2>Move or copy</h2>{{ close() }}</header>
@@ -53,9 +68,12 @@
           <select name="container" required>
             <option value="">Choose a container</option>
             {% for name, public in targets.items() %}
-            <option value="{{ name }}">{{ name }} · {{ 'Public' if public else 'Private' }}</option>
+            <option value="{{ name }}" {% if name == resource.container %}selected{% endif %}>{{ name }} · {{ 'Public' if public else 'Private' }}</option>
             {% endfor %}
           </select>
+        </label>
+        <label>Destination folder (optional)
+          <input name="folder" placeholder="trips/2026">
         </label>
         <p>Moving keeps the resource ID. Copying creates a new ID. The destination’s permissions apply to both. Anyone can read files in public containers.</p>
         <div class="actions">

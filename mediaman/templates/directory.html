@@ -17,7 +17,11 @@
       <strong>{{ name }}</strong>
     </div>
     {% if section == 'users' %}
+    {% if data.disabled %}
+    <span class="status disabled">Disabled</span>
+    {% else %}
     <span class="status {{ 'active' if data.active else '' }}">{{ 'Token active' if data.active else 'No token' }}</span>
+    {% endif %}
     <div class="tags">
       {% for profile in data.profiles %}<span>{{ profile }}</span>{% else %}<span>No profiles</span>{% endfor %}
     </div>
@@ -105,6 +109,16 @@
 {% for username, user in users.items() %}
 <dialog id="user-{{ loop.index }}">
   <header><h2>{{ username }}</h2>{{ close() }}</header>
+  <form method="post" class="line" action="{{ url_for('web.user_access', username=username) }}">
+    {{ csrf() }}
+    {% if user.disabled %}
+    <span>Access disabled</span>
+    <button name="action" value="enable">Enable access</button>
+    {% else %}
+    <span>Access enabled</span>
+    <button name="action" value="disable" data-confirm="Disable access for {{ username }}? Their token and profiles will be kept.">Disable access</button>
+    {% endif %}
+  </form>
   <h3>Profiles</h3>
   {% for profile in user.profiles %}
   <form method="post" class="line" action="{{ url_for('web.membership', username=username) }}">

@@ -1,20 +1,30 @@
-"""Administer MediaMan locally and start its development server."""
+"""Browse MediaMan over HTTP, administer a local catalog and start the server."""
 
+import http.client
 import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import sys
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode, urlsplit
 
 import click
 import psycopg2
 
 from .api import create_app
+from .audit import LOCAL
 from .store import Store
 
 
 def _name(ctx, param, value):
+    if value is None:
+        return None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
         raise click.BadParameter(
             "Use 1–64 letters, digits, hyphens or underscores, starting with a letter or digit."
@@ -40,7 +50,104 @@ def _name(ctx, param, value):
 @click.pass_context
 def _commands(ctx, data_dir: Path, backend: str):
     """Manage users, profiles, media containers and resource access."""
-    ctx.obj = Store(data_dir, backend)
+    if ctx.invoked_subcommand not in {"catalog", "transactions"}:
+        ctx.obj = Store(data_dir, backend)
+
+
+_server_url = click.option(
+    "--url", envvar="MEDIAMAN_URL", default="http://127.0.0.1:8000", show_default=True,
+    help="MediaMan server origin (or set MEDIAMAN_URL).",
+)
+
+
+@contextmanager
+def _server_response(url, path, token, *, administrator=False):
+    """Read a single server response without forwarding credentials on redirects."""
+    origin = urlsplit(url)
+    if (origin.scheme not in ("http", "https") or not origin.hostname
+            or origin.username is not None or origin.path not in ("", "/")
+            or origin.query or origin.fragment):
+        raise click.BadParameter("Use an HTTP or HTTPS server origin.", param_hint="--url")
+    if administrator and origin.scheme == "http" and origin.hostname not in {
+        "localhost", "127.0.0.1", "::1",
+    }:
+        raise click.BadParameter("Use HTTPS for remote administrator access.", param_hint="--url")
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    connect = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
+    connection = connect(origin.hostname, origin.port, timeout=10)
+    try:
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise click.ClickException(f"MediaMan returned HTTP {response.status} {response.reason}")
+        yield response
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        raise click.ClickException(f"Could not read the MediaMan server: {error}") from error
+    finally:
+        connection.close()
+
+
+def _localize_file_times(files):
+    """Display file times with the client's local offset for each instant."""
+    for item in files:
+        timestamp = item.get("last_modified")
+        if timestamp:
+            modified = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            item["last_modified"] = modified.astimezone().isoformat()
+
+
+@_commands.command()
+@_server_url
+def catalog(url: str):
+    """List readable containers and files over HTTP using MEDIAMAN_TOKEN if set."""
+    with _server_response(url, "/v1/catalog", os.getenv("MEDIAMAN_TOKEN")) as response:
+        result = json.load(response)
+    for container in result["containers"].values():
+        _localize_file_times(container["resources"])
+    click.echo(json.dumps(result, indent=2))
+
+
+@_commands.command()
+@click.pass_obj
+def list_users(store: Store):
+    """List local users, account and token status, memberships and creator status."""
+    users = store.directory()["users"]
+    store.record_access(LOCAL, "list_users", count=len(users))
+    click.echo(json.dumps(users, indent=2))
+
+
+@_commands.command()
+@click.pass_obj
+def list_profiles(store: Store):
+    """List local profiles and their members."""
+    profiles = store.directory()["profiles"]
+    store.record_access(LOCAL, "list_profiles", count=len(profiles))
+    click.echo(json.dumps(profiles, indent=2))
+
+
+@_commands.command()
+@click.pass_obj
+def list_containers(store: Store):
+    """List all local containers, their visibility and profile grants."""
+    directory = store.directory()
+    containers = {
+        name: {"public": public, "profiles": directory["grants"][name]}
+        for name, public in directory["containers"].items()
+    }
+    store.record_access(LOCAL, "list_containers", count=len(containers))
+    click.echo(json.dumps(containers, indent=2))
+
+
+@_commands.command()
+@click.argument("container", required=False, callback=_name)
+@click.pass_obj
+def list_files(store: Store, container: str | None):
+    """List file metadata in all local containers or just CONTAINER."""
+    files = store.list_files(container)
+    _localize_file_times(files)
+    click.echo(json.dumps(files, indent=2))
 
 
 @_commands.command()
@@ -55,32 +162,95 @@ def create(store: Store, container: str, public: bool):
 @_commands.command()
 @click.argument("container", callback=_name)
 @click.argument("file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--folder", default="", help="Folder within the container, e.g. trips/2026.")
 @click.option(
     "--creator", required=True, callback=_name, help="Registered user responsible for the import."
 )
 @click.option("--description", default="", help="Plain-text description of the resource.")
 @click.pass_obj
-def add(store: Store, container: str, file: Path, creator: str, description: str):
+def add(store: Store, container: str, file: Path, creator: str, description: str, folder: str):
     """Import a file into a container and print its resource ID."""
-    click.echo(store.add(container, file, creator, description=description))
+    click.echo(store.add(container, file, creator, description=description, folder=folder))
+
+
+@_commands.command()
+@click.argument("resource_id")
+@click.argument("filename")
+@click.pass_obj
+def rename(store: Store, resource_id: str, filename: str):
+    """Change the filename of one resource."""
+    store.rename_resource(resource_id, filename)
+
+
+@_commands.command()
+@_server_url
+@click.option("--actor", default="", help="Filter by exact actor name.")
+@click.option("--resource-id", default="", help="Include copies made from or to this ID.")
+@click.option("--before", default="", help="Show entries older than this transaction ID.")
+@click.option("--limit", type=click.IntRange(1, 1000), help="Maximum entries (JSON defaults to 50).")
+@click.option("--csv", "as_csv", is_flag=True, help="Export all matching entries as CSV to stdout.")
+@click.option(
+    "-o", "--output", type=click.Path(dir_okay=False, path_type=Path),
+    help="Save the CSV export to this file.",
+)
+def transactions(
+    url: str, actor: str, resource_id: str, before: str, limit: int | None,
+    as_csv: bool, output: Path | None,
+):
+    """Read administrator-only history using MEDIAMAN_ADMIN_TOKEN or a hidden prompt."""
+    key = os.getenv("MEDIAMAN_ADMIN_TOKEN") or click.prompt(
+        "Administrator key", hide_input=True, err=True
+    )
+    filters = {"actor": actor, "resource_id": resource_id, "before": before}
+    if limit is not None:
+        filters["limit"] = limit
+    if as_csv or output:
+        filters["format"] = "csv"
+    path = "/v1/transactions?" + urlencode(filters)
+    with _server_response(url, path, key, administrator=True) as response:
+        if not (as_csv or output):
+            click.echo(json.dumps(json.load(response), indent=2))
+            return
+        if response.headers.get_content_type() != "text/csv":
+            raise click.ClickException("The server did not return a CSV export.")
+        if output:
+            _save_csv(response, output)
+        else:
+            shutil.copyfileobj(response, sys.stdout.buffer)
+
+
+def _save_csv(response, output):
+    """Publish a private file only after the entire download has succeeded."""
+    with NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
+        path = Path(temporary.name)
+        try:
+            shutil.copyfileobj(response, temporary)
+            if response.length:
+                raise click.ClickException("Incomplete CSV download.")
+            temporary.close()
+            path.replace(output)
+        finally:
+            path.unlink(missing_ok=True)
 
 
 @_commands.command()
 @click.argument("resource_id")
 @click.argument("container", callback=_name)
+@click.option("--folder", default="", help="Destination folder within the container.")
 @click.pass_obj
-def move(store: Store, resource_id: str, container: str):
-    """Move a resource to another container, keeping its ID and grants."""
-    click.echo(store.transfer_resource(resource_id, container, copy=False))
+def move(store: Store, resource_id: str, container: str, folder: str):
+    """Move a resource to another container or folder, keeping its ID."""
+    click.echo(store.transfer_resource(resource_id, container, copy=False, folder=folder))
 
 
 @_commands.command()
 @click.argument("resource_id")
 @click.argument("container", callback=_name)
+@click.option("--folder", default="", help="Destination folder within the container.")
 @click.pass_obj
-def copy(store: Store, resource_id: str, container: str):
+def copy(store: Store, resource_id: str, container: str, folder: str):
     """Create a resource sharing the same media and print the new ID."""
-    click.echo(store.transfer_resource(resource_id, container, copy=True))
+    click.echo(store.transfer_resource(resource_id, container, copy=True, folder=folder))
 
 
 @_commands.command()

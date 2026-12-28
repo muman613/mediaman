@@ -16,6 +16,13 @@
     <option value="">All containers</option>
     {% for name in containers %}<option {% if container == name %}selected{% endif %}>{{ name }}</option>{% endfor %}
   </select>
+  {% if folders %}
+  <select name="folder" aria-label="Filter by folder">
+    <option value="/" {% if folder is none %}selected{% endif %}>All folders</option>
+    <option value="" {% if folder == '' %}selected{% endif %}>Container root</option>
+    {% for name in folders %}<option value="{{ name }}" {% if folder == name %}selected{% endif %}>{{ name }}</option>{% endfor %}
+  </select>
+  {% endif %}
   <select name="type" aria-label="Filter by type">
     <option value="">All types</option>
     {% for key, label in types.items() %}<option value="{{ key }}" {% if category == key %}selected{% endif %}>{{ label }}</option>{% endfor %}
@@ -48,12 +55,14 @@
       {% endif %}
     </div>
     <div class="card-info">
-      <strong title="{{ item.filename }}">{{ item.filename }}</strong>
-      <span>{{ types[kind] }} · {{ item.size|size }}</span>
+      <strong>{{ item.path }}</strong>
+      <span title="{{ 'Public' if item.public else 'Private' }}">
+        {{ icon('globe' if item.public else 'lock-keyhole') }}{{ types[kind] }} · {{ item.size|size }}
+      </span>
     </div>
     <div class="card-foot">
-      <span>{{ icon('folder-closed') }}{{ item.container }}</span>
-      <span title="{{ 'Public' if item.public else 'Private' }}">{{ icon('globe' if item.public else 'lock-keyhole') }}</span>
+      <span>Modified {{ modified_time(item.last_modified) }}</span>
+      <span class="resource-id">ID {{ item.id }}</span>
     </div>
   </a>
   {% endfor %}
@@ -63,7 +72,7 @@
   <div class="empty-icon">{{ icon('library-big') }}</div>
   {% if search or category or container %}
   <h2>No matching resources</h2>
-  <p>Try a different filename, container or type.</p>
+  <p>Try a different path, container or type.</p>
   {% elif g.admin %}
   <h2>Your library is empty</h2>
   <p>Upload a file to get started. Each file needs a container and a creator.</p>
@@ -105,6 +114,9 @@
         <option value="{{ name }}" {% if name == container %}selected{% endif %}>{{ name }} · {{ 'Public' if public else 'Private' }}</option>
         {% endfor %}
       </select>
+    </label>
+    <label>Folder (optional)
+      <input name="folder" value="{{ folder or '' }}" placeholder="trips/2026">
     </label>
     {% if g.admin %}
     <label>Creator
