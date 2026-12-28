@@ -1,6 +1,6 @@
 # Run MediaMan on a Raspberry Pi with local HTTPS
 
-This deployment uses two containers. Caddy listens on the Pi's LAN address on TCP port 443 and manages a private certificate. Gunicorn runs the MediaMan web interface and REST API behind Caddy. SQLite holds the catalog, permissions and media in a persistent Docker volume. The Pi needs no public DNS record or router port forwarding.
+This deployment uses three containers. Caddy listens on the Pi's LAN address on TCP port 443 and manages a private certificate. Gunicorn runs the MediaMan web interface and REST API behind Caddy. MediaMan sends live updates to browsers over HTTPS and publishes container changes to Mosquitto for services on a private Docker network. SQLite holds the catalog, permissions and media in a persistent Docker volume. The Pi needs no public DNS record or router port forwarding.
 
 ## Prepare the Pi
 
@@ -55,7 +55,7 @@ Expect `{"status":"ok"}`. For browser access, install the verified root certific
 ```bash
 # Inspect service status and recent startup messages.
 docker compose ps
-docker compose logs --tail=50 caddy mediaman
+docker compose logs --tail=50 caddy mediaman mosquitto
 
 # Use the same catalog from the command line.
 docker compose exec mediaman mediaman --help

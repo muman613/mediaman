@@ -12,4 +12,4 @@ RUN apt-get update \
     && install -d -m 0700 -o mediaman -g mediaman /data
 
 USER mediaman
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "120", "mediaman.wsgi:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "16", "--timeout", "120", "mediaman.wsgi:app"]

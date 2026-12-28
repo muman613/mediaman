@@ -1,5 +1,6 @@
 """Expose the MediaMan catalog and file contents over HTTP."""
 
+import atexit
 import os
 import secrets
 from io import BytesIO
@@ -10,6 +11,7 @@ from flask import Flask, Response, abort, g, request, send_file, url_for
 from werkzeug.exceptions import HTTPException
 
 from .audit import ADMIN, Actor
+from .events import ContainerEvents
 from .store import Store, _digest, folder_paths
 from .web import register_web
 
@@ -18,6 +20,9 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
     """Create the HTTP API and browser interface for a configured catalog."""
     app = Flask(__name__)
     store = root if isinstance(root, Store) else Store(root)
+    events = app.extensions["container_events"] = ContainerEvents(store)
+    if events.client:
+        atexit.register(events.close)
     admin_key = admin_key or os.getenv("MEDIAMAN_ADMIN_TOKEN")
     admin_digest = _digest(admin_key) if admin_key else None
 
@@ -41,6 +46,9 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         endpoint = request.endpoint
         # An audit database failure can itself cause a 500 during response processing.
         if endpoint in (None, "health", "static") or response.status_code == 500:
+            return response
+        # Repeated change checks are background traffic, not catalog reads.
+        if endpoint in ("changes", "web.changes") and response.status_code == 200:
             return response
         if request.method == "OPTIONS" or (endpoint == "web.login" and request.method != "POST"):
             return response
@@ -139,19 +147,35 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         g.access_details = {"count": len(entries)}
         return entries
 
-    @app.get("/v1/catalog")
-    def catalog():
-        """Show the caller's identity, readable containers and visible file metadata."""
+    def catalog_token():
+        """Distinguish an anonymous request from an invalid authorization header."""
         token = bearer_token()
         if not token and "Authorization" in request.headers:
             abort(401)
+        return token
+
+    @app.get("/v1/changes")
+    def changes():
+        """Report the caller's container revisions, optionally waiting for a change."""
+        token = catalog_token()
         try:
+            return events.changes(_digest(token) if token else b"", request.args.get("since"))
+        except PermissionError:
+            abort(401)
+
+    @app.get("/v1/catalog")
+    def catalog():
+        """Show the caller's identity, readable containers and visible file metadata."""
+        token = catalog_token()
+        try:
+            # Capture the cursor first so a concurrent write can only cause an extra refresh.
+            state = store.change_state(_digest(token) if token else b"")
             g.actor, result = store.api_catalog(token)
         except PermissionError:
             abort(401)
         g.action = "list_catalog"
         g.access_details = {"containers": len(result["containers"])}
-        return result
+        return result, {"X-MediaMan-Revision": state["revision"]}
 
     @app.get("/v1/containers/<container>/resources")
     def resources(container: str):

@@ -1,6 +1,7 @@
 """Persist identities, profile permissions and immutable media in a database."""
 
 import hashlib
+import json
 import mimetypes
 import os
 import secrets
@@ -22,6 +23,15 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS containers (
     name TEXT PRIMARY KEY,
     public INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS container_changes (
+    container TEXT PRIMARY KEY REFERENCES containers(name),
+    revision TEXT NOT NULL,
+    pending INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS library_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS container_uploads (
     container TEXT PRIMARY KEY REFERENCES containers(name)
@@ -195,6 +205,23 @@ def _media_type(filename):
     return "application/octet-stream" if encoding or not media_type else media_type
 
 
+def _changed(db, *containers):
+    """Signal committed changes, including access changes without a container write."""
+    for container in sorted(set(containers)):
+        db.execute(
+            """INSERT INTO container_changes (container, revision, pending) VALUES (?, ?, 1)
+               ON CONFLICT (container) DO UPDATE SET revision = excluded.revision, pending = 1""",
+            (container, uuid4().hex),
+        )
+    # One small row lets the server detect writes from other processes without
+    # scanning the catalog or reacting to audit entries and MQTT acknowledgments.
+    db.execute(
+        """INSERT INTO library_revision (id, revision) VALUES (1, ?)
+           ON CONFLICT (id) DO UPDATE SET revision = excluded.revision""",
+        (uuid4().hex,),
+    )
+
+
 def _digest(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
@@ -348,7 +375,7 @@ class Store:
             for table in (
                 "containers", "container_uploads", "users", "profiles", "grants", "resources",
                 "memberships", "resource_creators", "resource_descriptions", "read_permissions",
-                "manage_permissions", "container_permissions", "transaction_log",
+                "manage_permissions", "container_permissions", "container_changes", "transaction_log",
             ):
                 if table in tables:
                     rows = old.execute(f"SELECT * FROM {table}")
@@ -364,6 +391,7 @@ class Store:
             else:
                 for resource_id, size in old.execute("SELECT id, size FROM resources"):
                     self._import_legacy(db, self.root, resource_id, size)
+            _changed(db)
             audit.record(db, audit.LOCAL, "migrate_sqlite")
 
     def _copy_media(self, old, db, *, shared):
@@ -417,10 +445,63 @@ class Store:
         with self._connect() as db:
             audit.record(db, actor, action, **details)
 
+    @contextmanager
+    def change_monitor(self):
+        """Reuse a connection for lightweight checks without holding a read transaction."""
+        with self._connect(streaming=True) as db:
+            def revision():
+                row = db.execute("SELECT revision FROM library_revision WHERE id = 1").fetchone()
+                return row[0] if row else None
+
+            yield revision
+
+    def pending_changes(self):
+        """Read the latest committed change awaiting publication for each container."""
+        with self._connect() as db:
+            return db.execute(
+                "SELECT container, revision FROM container_changes WHERE pending = 1"
+            ).fetchall()
+
+    def acknowledge_change(self, container, revision):
+        """Preserve any newer change committed while the broker acknowledged this one."""
+        with self._connect() as db:
+            db.execute(
+                "UPDATE container_changes SET pending = 0 WHERE container = ? AND revision = ?",
+                (container, revision),
+            )
+
+    def change_state(self, digest, *, admin=False):
+        """Return opaque revisions for the current reader's accessible containers."""
+        with self._connect() as db:
+            rows = db.execute(
+                _PRINCIPAL + """SELECT p.*, c.revision FROM principal AS p
+                                LEFT JOIN container_changes AS c ON c.container = p.name
+                                ORDER BY p.name""",
+                (digest, digest, None, None, None),
+            ).fetchall()
+            if digest and not admin and not any(row["username"] or row["legacy_client"] for row in rows):
+                if rows or not self.identify(digest):
+                    raise PermissionError("Invalid token")
+            containers = {}
+            for row in rows:
+                name = row["name"]
+                revision = row["revision"]
+                if not (admin or row["public"] or row["profile_count"]):
+                    if not row["legacy_client"]:
+                        continue
+                    # Legacy grants cover only older files within a private container.
+                    visible = self._visible_rows(db, digest, name, None, False)
+                    revision = [_resource_metadata(item) for item in visible if item["id"] is not None]
+                # Include effective rights so membership changes also invalidate the view.
+                state = (revision, row["can_upload"], row["can_manage"])
+                containers[name] = _digest(json.dumps(state)).hex()
+        return {"revision": _digest(json.dumps(containers)).hex(), "containers": containers}
+
     def create(self, container: str, public: bool = False, *, actor=audit.LOCAL) -> None:
         """Create a container with optional public read access."""
         with self._connect() as db:
             db.execute("INSERT INTO containers VALUES (?, ?)", (container, int(public)))
+            _changed(db, container)
             audit.record(db, actor, "create_container", container=container, public=public)
 
     def container_access(self, digest: bytes) -> dict[str, dict]:
@@ -447,6 +528,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("Unknown user")
+            _changed(db)
             action = "disable_user" if disabled else "enable_user"
             audit.record(db, actor, action, username=username)
 
@@ -505,6 +587,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("This account is missing or owns resources. Revoke its token instead.")
+            _changed(db)
             audit.record(db, actor, "delete_user", username=username)
 
     def issue_token(self, username: str, *, actor=audit.LOCAL) -> str:
@@ -516,6 +599,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("Unknown user")
+            _changed(db)
             audit.record(db, actor, "issue_token", username=username)
         return token
 
@@ -525,6 +609,7 @@ class Store:
             result = db.execute("UPDATE users SET digest = NULL WHERE name = ?", (username,))
             if not result.rowcount:
                 raise ValueError("Unknown user")
+            _changed(db)
             audit.record(db, actor, "revoke_token", username=username)
 
     def create_profile(self, profile: str, *, actor=audit.LOCAL) -> None:
@@ -537,6 +622,7 @@ class Store:
         """Give a user the container permissions of a profile."""
         with self._connect() as db:
             db.execute("INSERT INTO memberships VALUES (?, ?)", (username, profile))
+            _changed(db)
             audit.record(db, actor, "assign_profile", username=username, profile=profile)
 
     def unassign(self, username: str, profile: str, *, actor=audit.LOCAL) -> None:
@@ -547,6 +633,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such membership")
+            _changed(db)
             audit.record(db, actor, "unassign_profile", username=username, profile=profile)
 
     def allow(
@@ -561,6 +648,7 @@ class Store:
                    can_upload = excluded.can_upload, can_manage = excluded.can_manage""",
                 (container, profile, int(upload), int(manage)),
             )
+            _changed(db, container)
             audit.record(db, actor, "set_permissions", container=container, profile=profile,
                          upload=upload, manage=manage)
 
@@ -573,6 +661,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such container permission")
+            _changed(db, container)
             audit.record(db, actor, "remove_permissions", container=container, profile=profile)
 
     def permissions(self, container: str) -> dict:
@@ -599,6 +688,7 @@ class Store:
             )
             if not result.rowcount:
                 raise ValueError("No such grant")
+            _changed(db, container)
             audit.record(db, audit.LOCAL, "revoke_grant", container=container, client=client)
 
     def add(
@@ -673,6 +763,7 @@ class Store:
             modified = int(time.time())
         size = self._write_chunks(db, resource_id, incoming, modified)
         db.execute("UPDATE resources SET size = ? WHERE id = ?", (size, resource_id))
+        _changed(db, container)
         audit.record(
             db, actor, "import" if actor.kind == "local" else "upload",
             resource={"id": resource_id, "filename": filename, "container": container, "folder": folder},
@@ -731,6 +822,7 @@ class Store:
                     "UPDATE resources SET container = ?, folder = ? WHERE id = ?",
                     (container, folder, resource_id),
                 )
+                _changed(db, resource["container"], container)
                 audit.record(db, actor, "move", resource=resource, **destination)
                 return resource_id
 
@@ -751,6 +843,7 @@ class Store:
                    SELECT ?, username FROM resource_creators WHERE resource_id = ?""",
                 (new_id, resource_id),
             )
+            _changed(db, container)
             audit.record(db, actor, "copy", resource=resource, copy_id=new_id, **destination)
             return new_id
 
@@ -766,6 +859,7 @@ class Store:
                 "UPDATE resources SET filename = ?, media_type = ? WHERE id = ?",
                 (filename, _media_type(filename), resource_id),
             )
+            _changed(db, resource["container"])
             audit.record(db, actor, "rename", resource=resource, new_filename=filename)
 
     def edit_description(
@@ -782,6 +876,7 @@ class Store:
             if previous == description.strip():
                 return
             self._set_description(db, resource_id, description)
+            _changed(db, resource["container"])
             audit.record(db, actor, "edit_description", resource=resource,
                          before=previous, after=description.strip())
 
@@ -804,6 +899,7 @@ class Store:
             if not remaining:
                 db.execute("DELETE FROM media_chunks WHERE media_id = ?", (media_id,))
                 db.execute("DELETE FROM media_objects WHERE id = ?", (media_id,))
+            _changed(db, resource["container"])
             audit.record(db, actor, "delete", resource=resource)
 
     def video_poster(self, resource_id: str) -> bytes | None:

@@ -35,8 +35,9 @@
   </div>
   {% endif %}
 </form>
-<div class="summary">
+<div class="summary" data-revision="{{ revision }}">
   {{ resources|length }} resource{{ '' if resources|length == 1 else 's' }}
+  <span role="status" hidden>Library changed. <a href="{{ request.full_path }}">Refresh</a></span>
   {% if search or category or container %}<a href="{{ url_for('web.library') }}">Clear filters</a>{% endif %}
 </div>
 {% if resources %}
