@@ -255,6 +255,7 @@ class Store:
         """Select the database and initialize its schema and legacy media."""
         self.backend = backend or os.getenv("MEDIAMAN_BACKEND", "postgresql")
         self.root = root.expanduser().resolve()
+        self._pending_audit = self.root / "pending-audit.sqlite3"
         if self.backend == "sqlite":
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         elif self.backend == "postgresql":
@@ -304,6 +305,8 @@ class Store:
             if self.backend == "sqlite" and "resource_id" in columns:
                 if db.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("Invalid media catalog references.")
+            if self.backend == "sqlite":
+                audit.attach_pending(db, self._pending_audit, merge=True)
 
     def _upgrade_media_objects(self, db):
         """Detach existing media IDs from resource lifetimes without copying any chunks."""
@@ -444,6 +447,8 @@ class Store:
             }
             if not {"containers", "resources"} <= tables:
                 raise ValueError("Expected a MediaMan SQLite catalog")
+            if "transaction_log" in tables:
+                audit.attach_pending(old, self._pending_audit)
             # Exclude concurrent imports and permission changes until the copy commits.
             db.execute("LOCK TABLE containers, users, profiles, transaction_log IN EXCLUSIVE MODE")
             for table in ("containers", "users", "profiles", "transaction_log"):
@@ -510,20 +515,39 @@ class Store:
         if copied != size:
             raise ValueError(f"Incomplete media for {media_id}")
 
+    @contextmanager
+    def _history(self, *, cursor_name=None):
+        """Read catalog and pending events in one snapshot, including for CSV exports."""
+        with self._connect(cursor_name=cursor_name) as db:
+            if self.backend == "sqlite" and self._pending_audit.is_file():
+                db.execute("BEGIN")
+                audit.attach_pending(db, self._pending_audit)
+            yield db
+
     def transactions(self, *, actor="", resource_id="", before="", limit=50) -> list[dict]:
         """Page through the transaction log, including deleted resources and copy targets."""
-        with self._connect() as db:
+        with self._history() as db:
             return audit.read(db, actor=actor, resource_id=resource_id, before=before, limit=limit)
 
     def export_transactions(self, output, **filters):
         """Export matching history in order, fetching PostgreSQL rows in batches."""
-        with self._connect(cursor_name="transaction_export") as db:
+        with self._history(cursor_name="transaction_export") as db:
             return audit.write_csv(db, output, **filters)
 
     def record_access(self, actor, action, **details):
         """Commit one HTTP access event before the response is sent."""
-        with self._connect() as db:
-            audit.record(db, actor, action, **details)
+        try:
+            with self._connect() as db:
+                if self.backend == "sqlite":
+                    # A large import can hold the catalog writer for the entire transfer.
+                    db.execute("PRAGMA busy_timeout = 0")
+                audit.record(db, actor, action, **details)
+                if self.backend == "sqlite":
+                    audit.attach_pending(db, self._pending_audit, merge=True)
+        except sqlite3.OperationalError as error:
+            if self.backend != "sqlite" or str(error) != "database is locked":
+                raise
+            audit.record_pending(self._pending_audit, actor, action, **details)
 
     @contextmanager
     def change_monitor(self):
@@ -619,6 +643,26 @@ class Store:
                 "SELECT name FROM users WHERE digest = ? AND disabled = 0", (digest,)
             ).fetchone()
             return row[0] if row else None
+
+    def account_directory(self, token: str) -> tuple[audit.Actor, dict]:
+        """Read only the enabled caller's account and memberships in one snapshot."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT u.name, m.profile,
+                          EXISTS (SELECT 1 FROM resource_creators WHERE username = u.name)
+                   FROM users AS u
+                   LEFT JOIN memberships AS m ON m.username = u.name
+                   WHERE u.digest = ? AND u.disabled = 0
+                   ORDER BY m.profile""", (_digest(token),)
+            ).fetchall()
+        if not rows:
+            raise PermissionError("Invalid token")
+        name = rows[0][0]
+        profiles = {profile: [name] for _, profile, _ in rows if profile is not None}
+        account = {
+            "active": True, "disabled": False, "creator": bool(rows[0][2]), "profiles": list(profiles),
+        }
+        return audit.Actor(name, "user", "api"), {"users": {name: account}, "profiles": profiles}
 
     def directory(self) -> dict:
         """Return administrative lists without exposing stored credentials."""
@@ -900,7 +944,8 @@ class Store:
         """Serialize changes and check the current user's rights in the write transaction."""
         if self.backend == "sqlite":
             db.execute("BEGIN IMMEDIATE")
-        query = """SELECT r.id, r.filename, r.container, r.folder, link.media_id FROM resources AS r
+        query = """SELECT r.id, r.filename, r.container, r.folder, r.media_type, link.media_id
+                   FROM resources AS r
                    JOIN resource_media AS link ON link.resource_id = r.id WHERE r.id = ?"""
         if self.backend == "postgresql":
             query += " FOR UPDATE"
@@ -967,10 +1012,13 @@ class Store:
             resource, actor = self._lock_resource(db, resource_id, digest, actor)
             if filename == resource["filename"]:
                 return
+            media_type = _media_type(filename)
             db.execute(
                 "UPDATE resources SET filename = ?, media_type = ? WHERE id = ?",
-                (filename, _media_type(filename), resource_id),
+                (filename, media_type, resource_id),
             )
+            if media_type != resource["media_type"]:
+                db.execute("DELETE FROM video_posters WHERE resource_id = ?", (resource_id,))
             _changed(db, resource["container"])
             audit.record(db, actor, "rename", resource=resource, new_filename=filename)
 
@@ -1022,14 +1070,18 @@ class Store:
             ).fetchone()
             return bytes(row[0]) if row else None
 
-    def cache_video_poster(self, resource_id: str, jpeg: bytes) -> None:
-        """Cache the first result unless the resource was deleted during extraction."""
+    def cache_video_poster(self, resource_id: str, jpeg: bytes, *, media_type=None) -> None:
+        """Cache the first result if the resource still has the type used for extraction."""
+        # Hold the resource through the insert so a concurrent rename either
+        # invalidates this result or prevents the old decoder from caching it.
+        lock = " FOR SHARE" if self.backend == "postgresql" else ""
         with self._connect() as db:
             db.execute(
                 "INSERT INTO video_posters (resource_id, jpeg) "
-                "SELECT id, ? FROM resources WHERE id = ? "
+                "SELECT id, ? FROM resources WHERE id = ? AND media_type = COALESCE(?, media_type)"
+                + lock + " "
                 "ON CONFLICT (resource_id) DO NOTHING",
-                (jpeg, resource_id),
+                (jpeg, resource_id, media_type),
             )
 
     def stream(self, resource_id: str, start: int, length: int):

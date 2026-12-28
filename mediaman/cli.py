@@ -7,7 +7,10 @@ import secrets
 import shutil
 import sqlite3
 import sys
+from configparser import ConfigParser, Error as ConfigError
+from functools import partial
 from pathlib import Path
+from unicodedata import combining, east_asian_width
 from urllib.parse import urlencode
 
 import click
@@ -17,9 +20,10 @@ from .api import create_app
 from .audit import LOCAL
 from . import credentials
 from .client import (
-    download_resource, localize_file_times, read_catalog, save_response, server_response, upload_resource,
+    download_resource, localize_file_times, read_catalog, save_response, server_origin, server_response,
+    upload_resource,
 )
-from .metadata import MEDIA_TYPES
+from .metadata import MEDIA_TYPES, properties_label
 from .store import Store
 
 
@@ -31,6 +35,29 @@ def _name(ctx, param, value):
             "Use 1–64 letters, digits, hyphens or underscores, starting with a letter or digit."
         )
     return value
+
+
+def _client_defaults():
+    """Read connection settings from this directory without executing the file."""
+    path = Path(".mediaman.conf")
+    parser = ConfigParser(interpolation=None)
+    try:
+        parser.read_string("[DEFAULT]\n" + path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ConfigError) as error:
+        raise click.ClickException(f"Cannot read {path}. Check the file and its key=value settings.") from error
+
+    settings = parser["mediaman"] if "mediaman" in parser else parser.defaults()
+    defaults = {}
+    for key in ("url", "ca_file"):
+        value = settings.get(key) or settings.get(f"mediaman_{key}")
+        if value:
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                value = value[1:-1]
+            if value:
+                defaults[key] = os.path.expanduser(value) if key == "ca_file" else value
+    return defaults
 
 
 @click.group()
@@ -51,23 +78,93 @@ def _name(ctx, param, value):
 @click.pass_context
 def _commands(ctx, data_dir: Path, backend: str):
     """Manage users, profiles, media containers and resource access."""
-    if ctx.invoked_subcommand not in {"browser", "catalog", "transactions", "download", "upload"}:
+    command = ctx.invoked_subcommand
+    if command in {"list-users", "list-profiles", "list-containers", "list-files"}:
+        # Wait for --keyring before opening or initializing a local database.
+        ctx.obj = partial(Store, data_dir, backend)
+    elif command in {"browser", "catalog", "transactions", "download", "upload"}:
+        # Click gives command-line options and environment variables priority over default_map.
+        ctx.default_map = {command: _client_defaults()}
+    else:
         ctx.obj = Store(data_dir, backend)
 
 
 _server_url = click.option(
     "--url", envvar="MEDIAMAN_URL", default="http://127.0.0.1:8000", show_default=True,
-    help="MediaMan server origin (or set MEDIAMAN_URL).",
+    help="MediaMan server origin (or set MEDIAMAN_URL or url in .mediaman.conf).",
 )
 _ca_file = click.option("--ca-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-                        envvar="MEDIAMAN_CA_FILE", help="Trusted CA certificate for private HTTPS.")
+                        envvar="MEDIAMAN_CA_FILE",
+                        help="Trusted CA certificate (or set MEDIAMAN_CA_FILE or ca_file in .mediaman.conf).")
+
+
+def _remote_listing(ctx, param, enabled):
+    """Load client settings before URL and CA validation only for remote listings."""
+    if enabled and not ctx.resilient_parsing:
+        ctx.default_map = _client_defaults()
+    return enabled
+
+
+def _check_credential_destination(url):
+    """Require explicit connection settings before using an unscoped credential."""
+    origin = server_origin(url, require_tls=True)
+    ctx = click.get_current_context()
+    source = click.core.ParameterSource.DEFAULT_MAP
+    if ctx.get_parameter_source("url") == source:
+        raise click.UsageError("For credentials, specify the server with --url or MEDIAMAN_URL "
+                               "instead of relying on .mediaman.conf.")
+    if origin.startswith("https://") and ctx.get_parameter_source("ca_file") == source:
+        raise click.UsageError("For credentials, specify the trusted certificate with --ca-file "
+                               "or MEDIAMAN_CA_FILE instead of relying on .mediaman.conf.")
+
+
+def _list_options(command):
+    """Select the listing source and output format."""
+    command = click.option("--json", "as_json", is_flag=True, help="Print the original JSON output.")(command)
+    command = click.option(
+        "--keyring", is_flag=True, is_eager=True, callback=_remote_listing,
+        help="Query the server using its saved GNOME Keyring token."
+    )(command)
+    return _server_url(_ca_file(click.pass_obj(command)))
+
+
+def _cell(value):
+    """Keep each value on one line, including descriptions supplied by other users."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if value is None or value == "":
+        return "-"
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in str(value))
+
+
+def _width(text):
+    """Count terminal columns for ordinary, wide and combining characters."""
+    return sum(2 if east_asian_width(char) in ("W", "F") else 1
+               for char in text if not combining(char))
+
+
+def _table(headers, rows):
+    """Align columns without truncating paths, IDs or other metadata."""
+    lines = [headers]
+    lines.extend(tuple(_cell(value) for value in row) for row in rows)
+    widths = [max(map(_width, column)) for column in zip(*lines)]
+    for index, row in enumerate(lines):
+        cells = [value + " " * (width - _width(value)) for value, width in zip(row, widths)]
+        click.echo("  ".join(cells).rstrip())
+        if index == 0:
+            click.echo("  ".join("-" * width for width in widths))
 
 
 @_commands.command()
 @_server_url
-def catalog(url: str):
-    """List readable containers and files over HTTP using MEDIAMAN_TOKEN if set."""
-    result = read_catalog(url, os.getenv("MEDIAMAN_TOKEN"))
+@_ca_file
+@click.option("--keyring", is_flag=True, help="Use the server's saved GNOME Keyring token instead of MEDIAMAN_TOKEN.")
+def catalog(url: str, ca_file: Path | None, keyring: bool):
+    """List readable containers and files using MEDIAMAN_TOKEN if set."""
+    token = credentials.read_token(url) if keyring else os.getenv("MEDIAMAN_TOKEN")
+    if token and not keyring:
+        _check_credential_destination(url)
+    result = read_catalog(url, token, ca_file=ca_file, require_tls=keyring)
     click.echo(json.dumps(result, indent=2))
 
 
@@ -95,7 +192,10 @@ def browser(url, ca_file, pick, kind, extension, limit, filename, location):
         from .browser import launch
     except ImportError as error:
         raise click.ClickException("The desktop browser requires Python with Tkinter.") from error
-    launch(url, ca_file, os.getenv("MEDIAMAN_TOKEN", ""))
+    token = os.getenv("MEDIAMAN_TOKEN", "")
+    if token:
+        _check_credential_destination(url)
+    launch(url, ca_file, token)
 
 
 def _progress(done, total):
@@ -131,45 +231,103 @@ def upload(url, ca_file, folder, filename, progress, container, source):
     click.echo(json.dumps(receipt))
 
 
-@_commands.command()
-@click.pass_obj
-def list_users(store: Store):
-    """List local users, account and token status, memberships and creator status."""
-    users = store.directory()["users"]
-    store.record_access(LOCAL, "list_users", count=len(users))
-    click.echo(json.dumps(users, indent=2))
+def _list_directory(open_store, section, keyring, url, ca_file):
+    """Read account or membership records from the selected source."""
+    if keyring:
+        with server_response(url, "/v1/directory", credentials.read_token(url),
+                             ca_file=ca_file, require_tls=True) as response:
+            entries = json.load(response)[section]
+    else:
+        store = open_store()
+        entries = store.directory()[section]
+        store.record_access(LOCAL, f"list_{section}", count=len(entries))
+    return entries
 
 
 @_commands.command()
-@click.pass_obj
-def list_profiles(store: Store):
-    """List local profiles and their members."""
-    profiles = store.directory()["profiles"]
-    store.record_access(LOCAL, "list_profiles", count=len(profiles))
-    click.echo(json.dumps(profiles, indent=2))
+@_list_options
+def list_users(open_store, keyring, url, ca_file, as_json):
+    """List local users or the account visible to the saved token."""
+    users = _list_directory(open_store, "users", keyring, url, ca_file)
+    if as_json:
+        return click.echo(json.dumps(users, indent=2))
+    _table(("User", "Active token", "Disabled", "Creator", "Profiles"), (
+        (name, user["active"], user["disabled"], user["creator"], ", ".join(user["profiles"]))
+        for name, user in users.items()
+    ))
 
 
 @_commands.command()
-@click.pass_obj
-def list_containers(store: Store):
-    """List all local containers, their visibility and profile grants."""
-    directory = store.directory()
-    containers = {
-        name: {"public": public, "profiles": directory["grants"][name]}
-        for name, public in directory["containers"].items()
-    }
-    store.record_access(LOCAL, "list_containers", count=len(containers))
-    click.echo(json.dumps(containers, indent=2))
+@_list_options
+def list_profiles(open_store, keyring, url, ca_file, as_json):
+    """List local profiles or the memberships visible to the saved token."""
+    profiles = _list_directory(open_store, "profiles", keyring, url, ca_file)
+    if as_json:
+        return click.echo(json.dumps(profiles, indent=2))
+    _table(("Profile", "Members"), ((name, ", ".join(members)) for name, members in profiles.items()))
+
+
+@_commands.command()
+@_list_options
+def list_containers(open_store, keyring, url, ca_file, as_json):
+    """List local container grants or readable containers and effective rights."""
+    if keyring:
+        catalog = read_catalog(url, credentials.read_token(url), ca_file=ca_file, require_tls=True)
+        containers = {
+            name: {key: info[key] for key in ("public", "upload", "manage")}
+            for name, info in catalog["containers"].items()
+        }
+    else:
+        store = open_store()
+        directory = store.directory()
+        containers = {
+            name: {"public": public, "profiles": directory["grants"][name]}
+            for name, public in directory["containers"].items()
+        }
+        store.record_access(LOCAL, "list_containers", count=len(containers))
+    if as_json:
+        return click.echo(json.dumps(containers, indent=2))
+    if keyring:
+        _table(("Container", "Public", "Upload", "Manage"), (
+            (name, info["public"], info["upload"], info["manage"])
+            for name, info in containers.items()
+        ))
+        return
+    rows = []
+    for name, info in containers.items():
+        if not info["profiles"]:
+            rows.append((name, info["public"], None, None, None, None))
+        for profile, grant in info["profiles"].items():
+            rows.append((name, info["public"], profile, ", ".join(grant["members"]),
+                         grant["upload"], grant["manage"]))
+    _table(("Container", "Public", "Profile", "Members", "Upload", "Manage"), rows)
 
 
 @_commands.command()
 @click.argument("container", required=False, callback=_name)
-@click.pass_obj
-def list_files(store: Store, container: str | None):
-    """List file metadata in all local containers or just CONTAINER."""
-    files = store.list_files(container)
-    localize_file_times(files)
-    click.echo(json.dumps(files, indent=2))
+@_list_options
+def list_files(open_store, container, keyring, url, ca_file, as_json):
+    """List file metadata in all accessible containers or just CONTAINER."""
+    if keyring:
+        catalog = read_catalog(url, credentials.read_token(url), ca_file=ca_file, require_tls=True)
+        containers = catalog["containers"]
+        if container and container not in containers:
+            raise click.ClickException("Unknown or inaccessible container.")
+        files = [
+            dict(resource, container=name)
+            for name, info in containers.items() if not container or name == container
+            for resource in info["resources"]
+        ]
+    else:
+        files = open_store().list_files(container)
+        localize_file_times(files)
+    if as_json:
+        return click.echo(json.dumps(files, indent=2))
+    _table(("Path", "Bytes", "Creator", "Modified", "Media type", "ID", "Description", "Properties"), (
+        (item["path"], item["size"], item["creator"], item["last_modified"], item["media_type"],
+         item["id"], item["description"], properties_label(item))
+        for item in files
+    ))
 
 
 @_commands.command()
@@ -215,6 +373,7 @@ def rename(store: Store, resource_id: str, filename: str):
 
 @_commands.command()
 @_server_url
+@_ca_file
 @click.option("--actor", default="", help="Filter by exact actor name.")
 @click.option("--resource-id", default="", help="Include copies made from or to this ID.")
 @click.option("--before", default="", help="Show entries older than this transaction ID.")
@@ -225,10 +384,11 @@ def rename(store: Store, resource_id: str, filename: str):
     help="Save the CSV export to this file.",
 )
 def transactions(
-    url: str, actor: str, resource_id: str, before: str, limit: int | None,
+    url: str, ca_file: Path | None, actor: str, resource_id: str, before: str, limit: int | None,
     as_csv: bool, output: Path | None,
 ):
     """Read administrator-only history using MEDIAMAN_ADMIN_TOKEN or a hidden prompt."""
+    _check_credential_destination(url)
     key = os.getenv("MEDIAMAN_ADMIN_TOKEN") or click.prompt(
         "Administrator key", hide_input=True, err=True
     )
@@ -238,7 +398,7 @@ def transactions(
     if as_csv or output:
         filters["format"] = "csv"
     path = "/v1/transactions?" + urlencode(filters)
-    with server_response(url, path, key, administrator=True) as response:
+    with server_response(url, path, key, administrator=True, ca_file=ca_file) as response:
         if not (as_csv or output):
             click.echo(json.dumps(json.load(response), indent=2))
             return

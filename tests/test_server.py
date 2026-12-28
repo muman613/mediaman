@@ -36,7 +36,9 @@ def sqlite_backend(monkeypatch):
     monkeypatch.setenv("MEDIAMAN_BACKEND", "sqlite")
     monkeypatch.delenv("MEDIAMAN_DATABASE_URL", raising=False)
     monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MEDIAMAN_TOKEN", raising=False)
     monkeypatch.delenv("MEDIAMAN_URL", raising=False)
+    monkeypatch.delenv("MEDIAMAN_CA_FILE", raising=False)
     monkeypatch.delenv("MEDIAMAN_MQTT_HOST", raising=False)
 
 
@@ -256,6 +258,28 @@ def test_image_thumbnail(tmp_path, backend, monkeypatch):
     assert client.get(path, headers=_bearer(token)).status_code == 404
 
 
+def test_preview_after_rename(tmp_path, backend, monkeypatch):
+    """A corrected extension must replace a cached failure and reject a late stale result."""
+    store = Store(tmp_path)
+    store.create("library", public=True)
+    store.create_user("alice")
+    resource = store.import_media("library", "scene.mp4", BytesIO(b"image"), "alice")
+    path = f"/v1/resources/{resource}/thumbnail"
+    client = create_app(store).test_client()
+    monkeypatch.setattr("mediaman.poster.midpoint_jpeg", lambda chunks: b"")
+    monkeypatch.setattr("mediaman.poster.image_jpeg", lambda chunks: b"jpeg")
+    assert client.get(path).status_code == 404
+    assert store.video_poster(resource) == b""
+    store.rename_resource(resource, "scene.png")
+    assert store.video_poster(resource) is None
+    store.cache_video_poster(resource, b"", media_type="video/mp4")
+    assert client.get(path).data == b"jpeg"
+    store.rename_resource(resource, "renamed.png")
+    assert store.video_poster(resource) == b"jpeg"
+    store.rename_resource(resource, "renamed.mp4")
+    assert store.video_poster(resource) is None
+
+
 def test_web_permissions(tmp_path, backend):
     """Check browser roles, cross-site form protection and live credential revocation."""
     store = Store(tmp_path)
@@ -339,7 +363,7 @@ def test_user_access(tmp_path, backend):
         store.user_upload("library", "new.txt", BytesIO(b"new"), digest)
     with pytest.raises(PermissionError):
         store.delete_resource(resource_id, digest=digest)
-    assert json.loads(_run(tmp_path, "list-users"))["alice"] == {
+    assert json.loads(_run(tmp_path, "list-users", "--json"))["alice"] == {
         "active": True, "disabled": True, "creator": True, "profiles": ["editors"],
     }
     assert admin.post(access, data={"csrf": admin_csrf, "action": "enable"}).status_code == 303
@@ -792,13 +816,123 @@ def test_desktop_client(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [output]
 
 
+def test_client_config(tmp_path, monkeypatch):
+    """Resolve connection settings per invocation with Click's normal option precedence."""
+    monkeypatch.chdir(tmp_path)
+    config = Path(".mediaman.conf")
+    ca = Path("local root.crt")
+    ca.touch()
+    calls = []
+
+    def catalog(url, token, *, ca_file, require_tls):
+        """Capture the effective settings without connecting to a server."""
+        calls.append((url, ca_file))
+        return {"containers": {}}
+
+    monkeypatch.setattr("mediaman.cli.read_catalog", catalog)
+    monkeypatch.setattr(credentials, "read_token", lambda url: "saved-token")
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("http://127.0.0.1:8000", None)
+    config.write_text("url = https://pi.example\nca_file = local root.crt\n")
+    _run(tmp_path, "catalog")
+    _run(tmp_path, "list-containers", "--keyring")
+    assert calls[-2:] == [("https://pi.example", ca)] * 2
+
+    config.write_text('MEDIAMAN_URL=https://other.example\nMEDIAMAN_CA_FILE="~/root.crt"\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    Path("root.crt").touch()
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("https://other.example", tmp_path / "root.crt")
+    monkeypatch.setenv("MEDIAMAN_URL", "https://env.example")
+    monkeypatch.setenv("MEDIAMAN_CA_FILE", str(ca))
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("https://env.example", ca)
+    _run(tmp_path, "catalog", "--url", "https://flag.example", "--ca-file", "root.crt")
+    assert calls[-1] == ("https://flag.example", Path("root.crt"))
+
+    config.write_text("invalid setting\n")
+    result = CliRunner().invoke(_commands, ["catalog"])
+    assert result.exit_code != 0 and ".mediaman.conf" in result.output
+    assert "User" in _run(tmp_path, "list-users")
+
+
+def test_listing_properties(tmp_path, monkeypatch):
+    """Show the same compact properties for local and keyring listings, including mixed catalogs."""
+    monkeypatch.chdir(tmp_path)
+    resource = {
+        "path": "library/clip.mkv", "size": 100, "creator": "alice", "last_modified": "2026-01-01T00:00:00Z",
+        "media_type": "video/x-matroska", "id": "clip", "description": "",
+        "properties": {"Duration": "0:00:02.000", "Tracks": 3},
+    }
+    files = [resource, dict(resource, path="library/other.mkv", id="other")]
+    del files[1]["properties"]
+    monkeypatch.setattr(Store, "list_files", lambda store, container: files)
+    monkeypatch.setattr(credentials, "read_token", lambda url: "saved-token")
+    monkeypatch.setattr("mediaman.cli.read_catalog", lambda *args, **kwargs: {
+        "containers": {"library": {"resources": files}},
+    })
+    for options in ([], ["--keyring"]):
+        header, _, clip, other = _run(tmp_path, "list-files", *options).splitlines()
+        assert header.endswith("Properties")
+        assert clip.endswith("Duration 0:00:02.000 · Tracks 3")
+        assert other.endswith("-")
+        entries = json.loads(_run(tmp_path, "list-files", *options, "--json"))
+        assert entries[0]["properties"] == resource["properties"]
+        assert "properties" not in entries[1]
+
+
+def test_credential_destinations(tmp_path, monkeypatch):
+    """Reject untrusted destinations before opening a connection or prompting for a key."""
+    monkeypatch.chdir(tmp_path)
+    config = Path(".mediaman.conf")
+    config.write_text("url = http://media.example\n")
+    runner = CliRunner()
+    monkeypatch.setenv("MEDIAMAN_TOKEN", "reader-token")
+    monkeypatch.setenv("MEDIAMAN_ADMIN_TOKEN", "admin-token")
+    monkeypatch.setattr(http.client, "HTTPConnection", pytest.fail)
+    monkeypatch.setattr(http.client, "HTTPSConnection", pytest.fail)
+    result = runner.invoke(_commands, ["catalog"])
+    assert result.exit_code != 0 and "HTTPS" in result.output
+    with pytest.raises(click.BadParameter, match="HTTPS"):
+        read_catalog("http://media.example", "reader-token")
+
+    config.write_text("url = https://media.example\n")
+    for command in ("catalog", "transactions", "browser"):
+        result = runner.invoke(_commands, [command])
+        assert result.exit_code != 0 and "--url" in result.output
+        assert "reader-token" not in result.output and "admin-token" not in result.output
+    monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN")
+    result = runner.invoke(_commands, ["transactions"], input="admin-token\n")
+    assert result.exit_code != 0 and "--url" in result.output and "Administrator key" not in result.output
+
+    Path("root.crt").touch()
+    config.write_text("ca_file = root.crt\n")
+    result = runner.invoke(_commands, ["catalog", "--url", "https://media.example"])
+    assert result.exit_code != 0 and "--ca-file" in result.output
+
+    def catalog(url, token, *, ca_file, require_tls):
+        """Capture the authorized request after explicit settings override the directory."""
+        assert (url, token, ca_file) == ("https://trusted.example", "reader-token", Path("root.crt"))
+        return {"containers": {}}
+
+    monkeypatch.setattr("mediaman.cli.read_catalog", catalog)
+    config.write_text("url = https://media.example\nca_file = root.crt\n")
+    monkeypatch.setenv("MEDIAMAN_URL", "https://trusted.example")
+    monkeypatch.setenv("MEDIAMAN_CA_FILE", "root.crt")
+    assert runner.invoke(_commands, ["catalog"]).exit_code == 0
+
+
 def test_keyring_transfers(tmp_path, monkeypatch):
     """Exercise the CLI, streamed multipart request and download against the Flask API."""
+    monkeypatch.chdir(tmp_path)
     store = Store(tmp_path)
     store.create("library")
     store.create_user("alice")
+    store.create_user("bob")
     store.create_profile("writers")
     store.assign("alice", "writers")
+    store.assign("bob", "writers")
+    store.create("private")
     store.allow("library", "writers", upload=True)
     token = store.issue_token("alice")
     client = create_app(store, admin_key="test-admin").test_client()
@@ -833,6 +967,10 @@ def test_keyring_transfers(tmp_path, monkeypatch):
     source = tmp_path / "scene.mp4"
     source.write_bytes(b"video" * 100000)
     runner = CliRunner()
+    catalog = runner.invoke(_commands, ["catalog", "--keyring"])
+    assert catalog.exit_code == 0, catalog.exception
+    assert json.loads(catalog.stdout)["username"] == "alice"
+    assert token not in catalog.output
     upload = runner.invoke(_commands, ["upload", "--progress", "--folder", "new/scenes",
                                        "--filename", "Scène.mp4", "library", str(source)])
     assert upload.exit_code == 0, upload.exception
@@ -847,9 +985,58 @@ def test_keyring_transfers(tmp_path, monkeypatch):
         assert "progress 500000 500000" in result.stderr
         assert token not in result.output
 
+    local = tmp_path / "unused"
+    options = ["--keyring", "--url", "http://127.0.0.1:8000"]
+    assert _run(local, "list-containers", *options).splitlines()[-1].split() == [
+        "library", "no", "yes", "no",
+    ]
+    assert "library/new/scenes/Scène.mp4" in _run(local, "list-files", *options)
+    assert "alice" in _run(local, "list-users", *options)
+    assert "writers" in _run(local, "list-profiles", *options)
+    options.append("--json")
+    assert json.loads(_run(local, "list-containers", *options)) == {
+        "library": {"public": False, "upload": True, "manage": False},
+    }
+    files = json.loads(_run(local, "list-files", *options))
+    assert files == json.loads(_run(local, "list-files", "library", *options))
+    assert files[0]["container"] == "library" and files[0]["id"] == receipt["id"]
+    assert json.loads(_run(local, "list-users", *options)) == {
+        "alice": {"active": True, "disabled": False, "creator": True, "profiles": ["writers"]},
+    }
+    assert json.loads(_run(local, "list-profiles", *options)) == {"writers": ["alice"]}
+    denied = runner.invoke(_commands, ["--data-dir", str(local), "list-files", "private", *options])
+    assert denied.exit_code != 0 and "inaccessible" in denied.output
+    assert not local.exists()
+
+
+def test_directory_access(tmp_path, backend):
+    """Restrict account and membership details to enabled users and administrators."""
+    store = Store(tmp_path)
+    store.create_user("reader")
+    store.create_user("other")
+    store.create_profile("staff")
+    store.assign("other", "staff")
+    token = store.issue_token("reader")
+    client = create_app(store, admin_key="admin-key").test_client()
+    url = "/v1/directory"
+    response = client.get(url, headers=_bearer(token))
+    assert response.json["profiles"] == {}
+    assert set(response.json["users"]) == {"reader"}
+    response = client.get(url, headers=_bearer("admin-key"))
+    assert response.json["profiles"] == {"staff": ["other"]}
+    assert set(response.json["users"]) == {"reader", "other"}
+    assert token not in response.text
+    store.set_user_disabled("reader", True)
+    for headers in ({}, _bearer(token), _bearer("wrong-key")):
+        assert client.get(url, headers=headers).status_code == 401
+    store.set_user_disabled("reader", False)
+    store.revoke_token("reader")
+    assert client.get(url, headers=_bearer(token)).status_code == 401
+
 
 def test_transaction_cli(tmp_path, monkeypatch):
     """Send CLI history requests to the server without opening a local database."""
+    monkeypatch.chdir(tmp_path)
     store = Store(tmp_path)
     store.create_user("reader")
     token = store.issue_token("reader")
@@ -952,6 +1139,38 @@ def test_transaction_access(tmp_path, backend):
     headers = {"Authorization": "Bearer invalid-token"}
     assert client.get("/v1/catalog", headers=headers).status_code == 401
     assert "invalid-token" not in json.dumps(store.transactions())
+
+
+def test_sqlite_access_during_write(tmp_path):
+    """Keep reads and history available while another connection holds the writer lock."""
+    store = Store(tmp_path, "sqlite")
+    store.create("library", public=True)
+    store.create_user("alice")
+    resource = store.import_media("library", "note.txt", BytesIO(b"sample"), "alice")
+    client = create_app(store).test_client()
+    url = f"/v1/resources/{resource}"
+    with store._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE resources SET size = 0 WHERE id = ?", (resource,))
+        assert client.get(url).data == b"sample"
+        part = client.get(url, headers={"Range": "bytes=1-2"})
+        assert part.status_code == 206 and part.data == b"am"
+        events = store.transactions(resource_id=resource)
+        assert [event["action"] for event in events] == ["read_media", "read_media", "import"]
+        assert events[0]["details"]["range"] == "bytes 1-2/6"
+        output = BytesIO()
+        assert store.export_transactions(output, resource_id=resource) == 3
+        assert [row["id"] for row in csv.DictReader(StringIO(output.getvalue().decode()))] == [
+            event["id"] for event in events
+        ]
+        writer.rollback()
+
+    # A restart recovers the records even if there was no later HTTP request.
+    reopened = Store(tmp_path, "sqlite")
+    assert reopened.transactions(resource_id=resource) == events
+    with reopened._connect() as db:
+        assert audit.read(db, resource_id=resource) == events
+    assert Store(tmp_path, "sqlite").transactions(resource_id=resource) == events
 
 
 def test_transaction_pagination_and_rollback(tmp_path, backend, monkeypatch):
@@ -1100,7 +1319,7 @@ def test_private_container(tmp_path, backend):
     response = client.get(url, headers=headers)
     assert response.data == b"confidential"
     assert response.headers["Last-Modified"] == "Tue, 02 Jan 2024 03:04:05 GMT"
-    files = json.loads(_run(tmp_path, "list-files", "private"))
+    files = json.loads(_run(tmp_path, "list-files", "private", "--json"))
     assert files[0]["last_modified"] == datetime.fromtimestamp(1704164645).astimezone().isoformat()
     assert client.get(base, headers=_bearer(other)).json == {"folders": [], "resources": []}
     assert client.get(url, headers=_bearer(other)).status_code == 404
@@ -1304,19 +1523,30 @@ def test_local_list_commands(tmp_path, backend):
     source = tmp_path / "notes.txt"
     source.write_text("notes")
     resource_id = _run(tmp_path, "add", "library", str(source), "--creator", "reader")
-    users = _run(tmp_path, "list-users")
+    assert _run(tmp_path, "list-users").splitlines()[-1].split() == [
+        "reader", "yes", "no", "yes", "reviewers",
+    ]
+    assert _run(tmp_path, "list-profiles").splitlines()[-1].split() == ["reviewers", "reader"]
+    containers = _run(tmp_path, "list-containers").splitlines()
+    assert containers[2].split() == ["empty", "no", "-", "-", "-", "-"]
+    assert containers[3].split() == ["library", "no", "reviewers", "reader", "no", "no"]
+    table = _run(tmp_path, "list-files", "library")
+    assert "library/notes.txt" in table and resource_id in table
+    empty = _run(tmp_path, "list-files", "empty").splitlines()
+    assert len(empty) == 2 and empty[0].startswith("Path")
+    users = _run(tmp_path, "list-users", "--json")
     assert token not in users
     assert json.loads(users) == {
         "reader": {"active": True, "disabled": False, "creator": True, "profiles": ["reviewers"]},
     }
-    assert json.loads(_run(tmp_path, "list-profiles")) == {"reviewers": ["reader"]}
-    containers = json.loads(_run(tmp_path, "list-containers"))
+    assert json.loads(_run(tmp_path, "list-profiles", "--json")) == {"reviewers": ["reader"]}
+    containers = json.loads(_run(tmp_path, "list-containers", "--json"))
     assert containers["empty"] == {"public": False, "profiles": {}}
     assert containers["library"]["profiles"]["reviewers"]["members"] == ["reader"]
-    files = json.loads(_run(tmp_path, "list-files"))
-    assert files == json.loads(_run(tmp_path, "list-files", "library"))
+    files = json.loads(_run(tmp_path, "list-files", "--json"))
+    assert files == json.loads(_run(tmp_path, "list-files", "library", "--json"))
     assert files[0]["container"] == "library" and files[0]["id"] == resource_id
-    assert json.loads(_run(tmp_path, "list-files", "empty")) == []
+    assert json.loads(_run(tmp_path, "list-files", "empty", "--json")) == []
     entries = Store(tmp_path).transactions(limit=6)
     assert [entry["action"] for entry in entries] == [
         "list_files", "list_files", "list_files", "list_containers", "list_profiles", "list_users",
@@ -1510,8 +1740,14 @@ def test_migrate_sqlite(tmp_path, postgres):
     metadata_path = f"/v1/resources/{image_id}/metadata"
     before = create_app(source).test_client().get(metadata_path).json
     path.unlink()
+    # Migration must include access events still waiting for a catalog write.
+    with source._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert create_app(source).test_client().get(f"/v1/resources/{copied}").data == b"secret"
+    history = source.transactions()
+    assert history[0]["action"] == "read_media"
     _run(tmp_path, "migrate-sqlite")
-    assert Store(tmp_path).transactions()[1:] == source.transactions()
+    assert Store(tmp_path).transactions()[1:] == history == source.transactions()
     assert Store(tmp_path).directory()["users"] == source.directory()["users"]
     digest = hashlib.sha256(token.encode()).digest()
     assert Store(tmp_path).container_access(digest)["library"]["can_upload"]

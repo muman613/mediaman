@@ -20,6 +20,21 @@ mediaman --help
 
 In a new terminal, return to the project directory and run `source .venv/bin/activate` before using the CLI.
 
+## Set a server for the current directory
+
+Create `.mediaman.conf` in the directory where you run the client. For a Raspberry Pi with a private certificate, use the HTTPS address on its certificate and the path to the trusted root certificate.
+
+```ini
+url = https://192.168.1.50
+ca_file = ~/.config/mediaman/raspi4b-dev.crt
+```
+
+Each setting is optional. Relative certificate paths start in the current directory. The client also accepts `MEDIAMAN_URL` and `MEDIAMAN_CA_FILE` as keys. Command-line options take precedence over environment variables, followed by the file and built-in defaults.
+
+The browser, picker, anonymous catalog, transfers and `list-*` commands with `--keyring` use these settings. For example, run `mediaman list-files --keyring` to use the saved token for the configured server.
+
+When using `MEDIAMAN_TOKEN` or running `mediaman transactions`, specify the server with `--url` or `MEDIAMAN_URL` if the directory file sets a URL. For HTTPS, also specify any private CA with `--ca-file` or `MEDIAMAN_CA_FILE`. This keeps a directory file from choosing the destination or certificate for those credentials. The default loopback server works without extra settings. Remote authenticated requests require HTTPS.
+
 ## Browse with the desktop client
 
 Install MediaMan on your computer and use Python with Tkinter. On Ubuntu, the system Python package is `python3-tk`. The desktop client uses the server's HTTP API and needs no local catalog.
@@ -162,6 +177,12 @@ curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:8000/v1/catalog
 
 For a remote server, pass `--url https://media.example.org` or set `MEDIAMAN_URL` to its HTTPS origin. Run `mediaman catalog` with `MEDIAMAN_TOKEN` unset to see public containers and files.
 
+To use a [saved GNOME Keyring token](#save-a-token-in-gnome-keyring), pass `--keyring` with the same server address you used to save the token. This option takes precedence over `MEDIAMAN_TOKEN`. For a Pi with private HTTPS, supply the trusted root certificate with `--ca-file` or `MEDIAMAN_CA_FILE`.
+
+```bash
+mediaman catalog --keyring --url https://192.168.1.50 --ca-file mediaman-root.crt
+```
+
 The exercise returns `username` of `bob` and one entry under `containers` named `library`. Its `resources` list contains `README.md` with `alice` as the creator. Both `upload` and `manage` are false. Each readable container appears even when its list is empty. Use the container name and resource ID to download a file.
 
 ## Read a file
@@ -249,9 +270,25 @@ The UTF-8 file includes one row per transaction. The `details` column contains J
 
 ### List users and permissions
 
-These operator commands use the local database and report the entire catalog. In the exercise, both `library` and `drafts` appear. The `active` flag means the user has a current token. The `disabled` flag means the account is suspended, even if it has a current token. The `creator` flag means at least one file credits that user.
+The four `list-*` commands print tables by default. For scripts, add `--json` to get the original JSON output, for example `mediaman list-files library --json`.
 
-| Command | JSON output |
+Use `--keyring` to query a remote server with the [saved token](#save-a-token-in-gnome-keyring) for that address. Set the server and certificate once for the current shell, or pass `--url` and `--ca-file` on each command.
+
+```bash
+export MEDIAMAN_URL=https://192.168.1.50
+export MEDIAMAN_CA_FILE="$PWD/mediaman-root.crt"
+mediaman list-containers --keyring
+mediaman list-files --keyring
+mediaman list-files library --keyring
+mediaman list-users --keyring
+mediaman list-profiles --keyring
+```
+
+The remote container list shows readable containers with your effective `upload` and `manage` rights. The file list includes only files you can read. With a user token, `list-users` shows your account and `list-profiles` shows your memberships. The full directory requires administrator access. Both directory commands require a server with the `/v1/directory` endpoint.
+
+Without `--keyring`, these operator commands use the local database and report the entire catalog. In the exercise, both `library` and `drafts` appear. The `active` flag means the user has a current token. The `disabled` flag means the account is suspended, even if it has a current token. The `creator` flag means at least one file credits that user.
+
+| Command | Output |
 | --- | --- |
 | `mediaman list-users` | Usernames, profile memberships, account status, token status and creator status |
 | `mediaman list-profiles` | Profiles and their members |
@@ -280,7 +317,7 @@ Each `mediaman add CONTAINER FILE --creator USER` copies the file and prints a n
 
 ### Backup and restore
 
-For PostgreSQL, use `pg_dump` to back up the database and `pg_restore` for a custom-format backup. For SQLite, stop the server and pause administrative commands before copying `catalog.sqlite3`. For a catalog from before database media storage, include the original `files/` directory too. Restore to a separate database or directory and point the server at it. A backup includes the media, token digests and permissions at the time of the backup.
+For PostgreSQL, use `pg_dump` to back up the database and `pg_restore` for a custom-format backup. For SQLite, stop the server and pause administrative commands before copying `catalog.sqlite3` and `pending-audit.sqlite3` if present. The second file holds access records waiting for a catalog write. For a catalog from before database media storage, include the original `files/` directory too. Restore to a separate database or directory and point the server at it. A backup includes the media, token digests and permissions at the time of the backup.
 
 ### Migrate to PostgreSQL
 

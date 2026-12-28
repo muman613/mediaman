@@ -67,4 +67,4 @@ docker compose start
 
 Run `docker compose up -d --build --wait` after updating the source. Keep the `catalog` volume for media and permissions, the `caddy_data` volume for certificate identity and the `.env` file for the keys. Back up the stopped volumes and configuration together in protected storage. Removing the volumes deletes the catalog and the trusted CA. A new CA requires distributing a new root certificate.
 
-This deployment starts with an empty SQLite catalog. An existing PostgreSQL catalog stays on its original server. For an existing SQLite catalog, stop its writers and make a backup before transferring its database into the deployment volume.
+This deployment starts with an empty SQLite catalog. An existing PostgreSQL catalog stays on its original server. For an existing SQLite catalog, stop its writers and make a backup before transferring `catalog.sqlite3` and any `pending-audit.sqlite3` into the deployment volume.

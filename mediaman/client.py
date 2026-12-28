@@ -45,7 +45,7 @@ def server_origin(url, *, require_tls=False):
 def server_response(url, path, token, *, administrator=False, ca_file=None, require_tls=False,
                     timeout=10, upload=None, progress=None):
     """Read a single server response without forwarding credentials on redirects."""
-    origin = urlsplit(server_origin(url, require_tls=administrator or require_tls))
+    origin = urlsplit(server_origin(url, require_tls=bool(token) or administrator or require_tls))
     headers = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
