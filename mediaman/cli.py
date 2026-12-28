@@ -173,6 +173,15 @@ def list_files(store: Store, container: str | None):
 
 
 @_commands.command()
+@click.pass_obj
+def index_metadata(store: Store):
+    """Inspect existing files that lack FFmpeg metadata."""
+    if not shutil.which("ffprobe"):
+        raise click.ClickException("Install FFmpeg and make ffprobe available on PATH.")
+    click.echo(f"Indexed {store.index_metadata()} media objects.")
+
+
+@_commands.command()
 @click.argument("container", callback=_name)
 @click.option("--public", is_flag=True, help="Allow anonymous reads.")
 @click.pass_obj

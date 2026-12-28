@@ -20,6 +20,7 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | `POST /v1/containers/{container}/resources` | `201` with the new resource ID and a `Location` header. |
 | `GET /v1/containers/{container}/resources/{id}` | `200` for the complete file or `206` for a byte range. |
 | `GET /v1/resources/{id}` | Read the file by its stable ID in its current container. |
+| `GET /v1/resources/{id}/metadata` | Read the stored FFprobe report with the same access checks as the file. |
 | `GET /v1/resources/{id}/thumbnail` | Get a JPEG preview with the same access checks as the original. |
 | `GET /v1/containers/{container}/by-path/{relative_path}` | Read the file by its folder path and filename. |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without a response body. |
@@ -120,7 +121,15 @@ The picker requests previews on selection. `GET /v1/resources/{id}/thumbnail` us
       "media_type": "video/mp4",
       "size": 1048576,
       "creator": "alice",
-      "description": "A ferry approaching the dock"
+      "description": "A ferry approaching the dock",
+      "properties": {
+        "Format": "QuickTime / MP4",
+        "Duration": "0:00:12.000",
+        "Bitrate": "699.1 kb/s",
+        "Tracks": 2,
+        "Video": "h264 · 1280 × 720",
+        "Audio": "aac · stereo · 48000 Hz"
+      }
     }
   ]
 }
@@ -129,6 +138,10 @@ The picker requests previews on selection. `GET /v1/resources/{id}/thumbnail` us
 The `path` joins the container, optional folder and filename. The root has an empty `folder` string. Each import produces a new ID, even for identical files. The `size` is in bytes. The `creator` is the registered user named by the operator during import, or `null` for older files. The `description` is an empty string when omitted. Media types come from the filename extension. Unknown types and filenames with a recognized compression encoding use `application/octet-stream`.
 
 The `last_modified` field gives the media modification time in UTC in ISO 8601 format, with second precision. It matches the HTTP `Last-Modified` header. Local imports use the source file's modification time. Browser and API uploads use the time MediaMan received the file. Renames, moves and description edits preserve the timestamp. Copies share it with the original.
+
+When FFprobe identifies a file, the optional `properties` object summarizes the container and the first video, image and audio streams. Its duration is formatted as hours, minutes, seconds and milliseconds. The track count includes all streams, including subtitles and attached pictures.
+
+Request `GET /v1/resources/{id}/metadata` for the complete report. The response contains `id` and `ffprobe`, which is `null` when no report is available. The report retains FFprobe's `format`, `streams`, `programs`, `chapters` and, on supported versions, `stream_groups`. It includes tags, dispositions and side data. MediaMan removes the temporary filename. Duration values in the report use FFprobe's original units and types. A stream can have its own duration or a `DURATION` tag. Some streams provide neither.
 
 ### Request media bytes
 
@@ -256,6 +269,7 @@ Each operation opens a database connection. PostgreSQL uses psycopg2 and SQLite 
 | `transaction_log` | UTC time, actor, action, resource snapshot, optional copy ID and JSON details |
 | `resource_media` | One media reference per resource, shared by copies |
 | `media_objects` | Media ID and modification time, including for empty files |
+| `media_metadata` | Optional JSON summary and FFprobe report shared by all references to a media ID |
 | `media_chunks` | Binary payloads keyed by media ID and starting byte offset |
 | `video_posters` | Midpoint JPEGs generated on first request, or empty bytes for videos without a readable frame |
 | `users` | Username, optional SHA-256 digest of the current random token and disabled flag |

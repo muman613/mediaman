@@ -1,4 +1,11 @@
 {% extends 'base.html' %}
+{% macro fields(values) %}
+<dl>
+  {% for label, value in values.items() %}
+  <dt>{{ label }}</dt><dd>{{ value }}</dd>
+  {% endfor %}
+</dl>
+{% endmacro %}
 {% block title %}{{ resource.filename }}{% endblock %}
 {% block content %}
 <a class="back" href="{{ url_for('web.library') }}">Back to library</a>
@@ -9,19 +16,41 @@
 {% set source = url_for('web.media', resource_id=resource.id) %}
 {% set kind = resource.media_type|kind %}
 <div class="details">
-  <div class="preview {{ kind }}">
-    {% if kind == 'video' %}
-    <video controls preload="none" poster="{{ url_for('web.poster', resource_id=resource.id) }}" src="{{ source }}"></video>
-    {% elif kind == 'audio' %}
-    {{ icon('audio-lines') }}
-    <audio controls preload="metadata" src="{{ source }}"></audio>
-    {% elif kind == 'image' %}
-    <img src="{{ source }}" alt="{{ resource.description or resource.filename }}">
-    {% elif resource.media_type.startswith('text/') or resource.media_type == 'application/pdf' %}
-    <iframe title="{{ resource.filename }}" src="{{ source }}"></iframe>
-    {% else %}
-    {{ icon('file-text' if kind == 'document' else 'file') }}
-    <p>Download this file to open it.</p>
+  <div class="stack">
+    <div class="preview {{ kind }}">
+      {% if kind == 'video' %}
+      <video controls preload="none" poster="{{ url_for('web.poster', resource_id=resource.id) }}" src="{{ source }}"></video>
+      {% elif kind == 'audio' %}
+      {{ icon('audio-lines') }}
+      <audio controls preload="metadata" src="{{ source }}"></audio>
+      {% elif kind == 'image' %}
+      <img src="{{ source }}" alt="{{ resource.description or resource.filename }}">
+      {% elif resource.media_type.startswith('text/') or resource.media_type == 'application/pdf' %}
+      <iframe title="{{ resource.filename }}" src="{{ source }}"></iframe>
+      {% else %}
+      {{ icon('file-text' if kind == 'document' else 'file') }}
+      <p>Download this file to open it.</p>
+      {% endif %}
+    </div>
+    {% if properties %}
+    <section class="panel padded media-properties">
+      <h2>Media properties</h2>
+      {{ fields(properties.fields) }}
+      <div class="tracks">
+        {% for track in properties.tracks %}
+        <section>
+          <h3>{{ track.type }} #{{ track.index }}</h3>
+          {{ fields(track.fields) }}
+        </section>
+        {% endfor %}
+      </div>
+      <details>
+        <summary>Full FFprobe report</summary>
+        <pre>{{ resource.ffprobe|tojson(indent=2) }}</pre>
+      </details>
+    </section>
+    {% elif kind in ('video', 'audio', 'image') %}
+    <p>FFmpeg metadata is unavailable for this file.</p>
     {% endif %}
   </div>
   <section class="panel padded">

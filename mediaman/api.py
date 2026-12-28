@@ -31,10 +31,13 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         return token.strip() if scheme.lower() == "bearer" else ""
 
-    def visible(container: str | None, resource_id: str | None = None, *, path=None) -> list[dict]:
+    def visible(container: str | None, resource_id: str | None = None, *, path=None,
+                include_report=False) -> list[dict]:
         """Apply the same permissions to listings, downloads, HEAD and ranges."""
         try:
-            g.actor, matches = store.api_resources(container, bearer_token(), resource_id, path=path)
+            g.actor, matches = store.api_resources(
+                container, bearer_token(), resource_id, path=path, include_report=include_report
+            )
             return matches
         except LookupError:
             abort(404)
@@ -216,6 +219,15 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         return receipt, 201, {
             "Location": url_for("content", container=container, resource_id=receipt["id"])
         }
+
+    @app.get("/v1/resources/<resource_id>/metadata")
+    def metadata(resource_id):
+        """Return the authorized resource's full report without reading media chunks."""
+        matches = visible(None, resource_id, include_report=True)
+        if not matches:
+            abort(404)
+        g.resource = matches[0]
+        return {"id": resource_id, "ffprobe": g.resource.get("ffprobe")}
 
     @app.get("/v1/resources/<resource_id>/thumbnail")
     def preview(resource_id):
