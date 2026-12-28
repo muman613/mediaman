@@ -540,6 +540,26 @@ class Store:
             ).fetchone()
             return row[0] if row else None
 
+    def account_directory(self, token: str) -> tuple[audit.Actor, dict]:
+        """Read only the enabled caller's account and memberships in one snapshot."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT u.name, m.profile,
+                          EXISTS (SELECT 1 FROM resource_creators WHERE username = u.name)
+                   FROM users AS u
+                   LEFT JOIN memberships AS m ON m.username = u.name
+                   WHERE u.digest = ? AND u.disabled = 0
+                   ORDER BY m.profile""", (_digest(token),)
+            ).fetchall()
+        if not rows:
+            raise PermissionError("Invalid token")
+        name = rows[0][0]
+        profiles = {profile: [name] for _, profile, _ in rows if profile is not None}
+        account = {
+            "active": True, "disabled": False, "creator": bool(rows[0][2]), "profiles": list(profiles),
+        }
+        return audit.Actor(name, "user", "api"), {"users": {name: account}, "profiles": profiles}
+
     def directory(self) -> dict:
         """Return administrative lists without exposing stored credentials."""
         with self._connect() as db:

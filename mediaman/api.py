@@ -127,10 +127,26 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         g.access_details = {"count": count}
         return response
 
+    def is_administrator():
+        return bool(admin_digest and secrets.compare_digest(_digest(bearer_token()), admin_digest))
+
+    @app.get("/v1/directory")
+    def directory():
+        """Limit account and membership details to the caller unless an administrator."""
+        if is_administrator():
+            g.actor = ADMIN._replace(channel="api")
+            data = store.directory()
+            return {"users": data["users"], "profiles": data["profiles"]}
+        try:
+            g.actor, result = store.account_directory(bearer_token())
+        except PermissionError:
+            abort(401)
+        return result
+
     @app.get("/v1/transactions")
     def transactions():
         """Require the server's administrator key before reading any history."""
-        if not admin_digest or not secrets.compare_digest(_digest(bearer_token()), admin_digest):
+        if not is_administrator():
             abort(401)
         g.actor = ADMIN._replace(channel="api")
         format_name = request.args.get("format", "json")

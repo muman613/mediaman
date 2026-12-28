@@ -259,7 +259,7 @@ def test_user_access(tmp_path, backend):
         store.user_upload("library", "new.txt", BytesIO(b"new"), digest)
     with pytest.raises(PermissionError):
         store.delete_resource(resource_id, digest=digest)
-    assert json.loads(_run(tmp_path, "list-users"))["alice"] == {
+    assert json.loads(_run(tmp_path, "list-users", "--json"))["alice"] == {
         "active": True, "disabled": True, "creator": True, "profiles": ["editors"],
     }
     assert admin.post(access, data={"csrf": admin_csrf, "action": "enable"}).status_code == 303
@@ -717,8 +717,11 @@ def test_keyring_transfers(tmp_path, monkeypatch):
     store = Store(tmp_path)
     store.create("library")
     store.create_user("alice")
+    store.create_user("bob")
     store.create_profile("writers")
     store.assign("alice", "writers")
+    store.assign("bob", "writers")
+    store.create("private")
     store.allow("library", "writers", upload=True)
     token = store.issue_token("alice")
     client = create_app(store, admin_key="test-admin").test_client()
@@ -753,6 +756,10 @@ def test_keyring_transfers(tmp_path, monkeypatch):
     source = tmp_path / "scene.mp4"
     source.write_bytes(b"video" * 100000)
     runner = CliRunner()
+    catalog = runner.invoke(_commands, ["catalog", "--keyring"])
+    assert catalog.exit_code == 0, catalog.exception
+    assert json.loads(catalog.stdout)["username"] == "alice"
+    assert token not in catalog.output
     upload = runner.invoke(_commands, ["upload", "--progress", "--folder", "new/scenes",
                                        "--filename", "Scène.mp4", "library", str(source)])
     assert upload.exit_code == 0, upload.exception
@@ -766,6 +773,54 @@ def test_keyring_transfers(tmp_path, monkeypatch):
         assert "progress 262144 500000" in result.stderr
         assert "progress 500000 500000" in result.stderr
         assert token not in result.output
+
+    local = tmp_path / "unused"
+    options = ["--keyring", "--url", "http://127.0.0.1:8000"]
+    assert _run(local, "list-containers", *options).splitlines()[-1].split() == [
+        "library", "no", "yes", "no",
+    ]
+    assert "library/new/scenes/Scène.mp4" in _run(local, "list-files", *options)
+    assert "alice" in _run(local, "list-users", *options)
+    assert "writers" in _run(local, "list-profiles", *options)
+    options.append("--json")
+    assert json.loads(_run(local, "list-containers", *options)) == {
+        "library": {"public": False, "upload": True, "manage": False},
+    }
+    files = json.loads(_run(local, "list-files", *options))
+    assert files == json.loads(_run(local, "list-files", "library", *options))
+    assert files[0]["container"] == "library" and files[0]["id"] == receipt["id"]
+    assert json.loads(_run(local, "list-users", *options)) == {
+        "alice": {"active": True, "disabled": False, "creator": True, "profiles": ["writers"]},
+    }
+    assert json.loads(_run(local, "list-profiles", *options)) == {"writers": ["alice"]}
+    denied = runner.invoke(_commands, ["--data-dir", str(local), "list-files", "private", *options])
+    assert denied.exit_code != 0 and "inaccessible" in denied.output
+    assert not local.exists()
+
+
+def test_directory_access(tmp_path, backend):
+    """Restrict account and membership details to enabled users and administrators."""
+    store = Store(tmp_path)
+    store.create_user("reader")
+    store.create_user("other")
+    store.create_profile("staff")
+    store.assign("other", "staff")
+    token = store.issue_token("reader")
+    client = create_app(store, admin_key="admin-key").test_client()
+    url = "/v1/directory"
+    response = client.get(url, headers=_bearer(token))
+    assert response.json["profiles"] == {}
+    assert set(response.json["users"]) == {"reader"}
+    response = client.get(url, headers=_bearer("admin-key"))
+    assert response.json["profiles"] == {"staff": ["other"]}
+    assert set(response.json["users"]) == {"reader", "other"}
+    assert token not in response.text
+    store.set_user_disabled("reader", True)
+    for headers in ({}, _bearer(token), _bearer("wrong-key")):
+        assert client.get(url, headers=headers).status_code == 401
+    store.set_user_disabled("reader", False)
+    store.revoke_token("reader")
+    assert client.get(url, headers=_bearer(token)).status_code == 401
 
 
 def test_transaction_cli(tmp_path, monkeypatch):
@@ -1020,7 +1075,7 @@ def test_private_container(tmp_path, backend):
     response = client.get(url, headers=headers)
     assert response.data == b"confidential"
     assert response.headers["Last-Modified"] == "Tue, 02 Jan 2024 03:04:05 GMT"
-    files = json.loads(_run(tmp_path, "list-files", "private"))
+    files = json.loads(_run(tmp_path, "list-files", "private", "--json"))
     assert files[0]["last_modified"] == datetime.fromtimestamp(1704164645).astimezone().isoformat()
     assert client.get(base, headers=_bearer(other)).json == {"folders": [], "resources": []}
     assert client.get(url, headers=_bearer(other)).status_code == 404
@@ -1224,19 +1279,30 @@ def test_local_list_commands(tmp_path, backend):
     source = tmp_path / "notes.txt"
     source.write_text("notes")
     resource_id = _run(tmp_path, "add", "library", str(source), "--creator", "reader")
-    users = _run(tmp_path, "list-users")
+    assert _run(tmp_path, "list-users").splitlines()[-1].split() == [
+        "reader", "yes", "no", "yes", "reviewers",
+    ]
+    assert _run(tmp_path, "list-profiles").splitlines()[-1].split() == ["reviewers", "reader"]
+    containers = _run(tmp_path, "list-containers").splitlines()
+    assert containers[2].split() == ["empty", "no", "-", "-", "-", "-"]
+    assert containers[3].split() == ["library", "no", "reviewers", "reader", "no", "no"]
+    table = _run(tmp_path, "list-files", "library")
+    assert "library/notes.txt" in table and resource_id in table
+    empty = _run(tmp_path, "list-files", "empty").splitlines()
+    assert len(empty) == 2 and empty[0].startswith("Path")
+    users = _run(tmp_path, "list-users", "--json")
     assert token not in users
     assert json.loads(users) == {
         "reader": {"active": True, "disabled": False, "creator": True, "profiles": ["reviewers"]},
     }
-    assert json.loads(_run(tmp_path, "list-profiles")) == {"reviewers": ["reader"]}
-    containers = json.loads(_run(tmp_path, "list-containers"))
+    assert json.loads(_run(tmp_path, "list-profiles", "--json")) == {"reviewers": ["reader"]}
+    containers = json.loads(_run(tmp_path, "list-containers", "--json"))
     assert containers["empty"] == {"public": False, "profiles": {}}
     assert containers["library"]["profiles"]["reviewers"]["members"] == ["reader"]
-    files = json.loads(_run(tmp_path, "list-files"))
-    assert files == json.loads(_run(tmp_path, "list-files", "library"))
+    files = json.loads(_run(tmp_path, "list-files", "--json"))
+    assert files == json.loads(_run(tmp_path, "list-files", "library", "--json"))
     assert files[0]["container"] == "library" and files[0]["id"] == resource_id
-    assert json.loads(_run(tmp_path, "list-files", "empty")) == []
+    assert json.loads(_run(tmp_path, "list-files", "empty", "--json")) == []
     entries = Store(tmp_path).transactions(limit=6)
     assert [entry["action"] for entry in entries] == [
         "list_files", "list_files", "list_files", "list_containers", "list_profiles", "list_users",

@@ -14,6 +14,7 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | --- | --- |
 | `GET /health` | `200` with `{"status":"ok"}`. This checks the HTTP process. |
 | `GET /v1/catalog` | `200` with the caller's username and all readable containers and files. |
+| `GET /v1/directory` | `200` with the caller's account and memberships or the full administrator directory. |
 | `GET /v1/changes` | `200` with the caller's current library revision and per-container revisions. |
 | `GET /v1/transactions` | `200` with a JSON array of transaction records for the administrator. |
 | `GET /v1/containers/{container}/resources` | `200` with a JSON object containing the visible resources. |
@@ -47,7 +48,11 @@ Send `GET /v1/catalog` with a user bearer token to discover containers without k
 }
 ```
 
-Anonymous requests return public containers with `username` set to `null`. Legacy application tokens also return `null` and can discover their granted container with only the files eligible for legacy access. An invalid or revoked credential returns 401. The user directory is available to local operators through `mediaman list-users` and to web administrators.
+Anonymous requests return public containers with `username` set to `null`. Legacy application tokens also return `null` and can discover their granted container with only the files eligible for legacy access. An invalid or revoked credential returns 401.
+
+### Read account and membership details
+
+Send `GET /v1/directory` with an enabled user's bearer token. The `users` object maps the caller's username to account status, creator status and profile names. The `profiles` object maps each of the caller's profiles to a list containing only the caller. With the server administrator key, the same endpoint returns all accounts, profiles and members. Missing, invalid, revoked and legacy tokens and disabled accounts receive 401.
 
 ### Watch container changes
 

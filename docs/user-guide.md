@@ -154,6 +154,12 @@ curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:8000/v1/catalog
 
 For a remote server, pass `--url https://media.example.org` or set `MEDIAMAN_URL` to its HTTPS origin. Run `mediaman catalog` with `MEDIAMAN_TOKEN` unset to see public containers and files.
 
+To use a [saved GNOME Keyring token](#save-a-token-in-gnome-keyring), pass `--keyring` with the same server address you used to save the token. This option takes precedence over `MEDIAMAN_TOKEN`. For a Pi with private HTTPS, supply the trusted root certificate with `--ca-file` or `MEDIAMAN_CA_FILE`.
+
+```bash
+mediaman catalog --keyring --url https://192.168.1.50 --ca-file mediaman-root.crt
+```
+
 The exercise returns `username` of `bob` and one entry under `containers` named `library`. Its `resources` list contains `README.md` with `alice` as the creator. Both `upload` and `manage` are false. Each readable container appears even when its list is empty. Use the container name and resource ID to download a file.
 
 ## Read a file
@@ -241,9 +247,25 @@ The UTF-8 file includes one row per transaction. The `details` column contains J
 
 ### List users and permissions
 
-These operator commands use the local database and report the entire catalog. In the exercise, both `library` and `drafts` appear. The `active` flag means the user has a current token. The `disabled` flag means the account is suspended, even if it has a current token. The `creator` flag means at least one file credits that user.
+The four `list-*` commands print tables by default. For scripts, add `--json` to get the original JSON output, for example `mediaman list-files library --json`.
 
-| Command | JSON output |
+Use `--keyring` to query a remote server with the [saved token](#save-a-token-in-gnome-keyring) for that address. Set the server and certificate once for the current shell, or pass `--url` and `--ca-file` on each command.
+
+```bash
+export MEDIAMAN_URL=https://192.168.1.50
+export MEDIAMAN_CA_FILE="$PWD/mediaman-root.crt"
+mediaman list-containers --keyring
+mediaman list-files --keyring
+mediaman list-files library --keyring
+mediaman list-users --keyring
+mediaman list-profiles --keyring
+```
+
+The remote container list shows readable containers with your effective `upload` and `manage` rights. The file list includes only files you can read. With a user token, `list-users` shows your account and `list-profiles` shows your memberships. The full directory requires administrator access. Both directory commands require a server with the `/v1/directory` endpoint.
+
+Without `--keyring`, these operator commands use the local database and report the entire catalog. In the exercise, both `library` and `drafts` appear. The `active` flag means the user has a current token. The `disabled` flag means the account is suspended, even if it has a current token. The `creator` flag means at least one file credits that user.
+
+| Command | Output |
 | --- | --- |
 | `mediaman list-users` | Usernames, profile memberships, account status, token status and creator status |
 | `mediaman list-profiles` | Profiles and their members |
