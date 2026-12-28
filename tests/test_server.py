@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from email.message import Message
+from pathlib import Path
 from uuid import uuid4
 
 import click
@@ -35,7 +36,9 @@ def sqlite_backend(monkeypatch):
     monkeypatch.setenv("MEDIAMAN_BACKEND", "sqlite")
     monkeypatch.delenv("MEDIAMAN_DATABASE_URL", raising=False)
     monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("MEDIAMAN_TOKEN", raising=False)
     monkeypatch.delenv("MEDIAMAN_URL", raising=False)
+    monkeypatch.delenv("MEDIAMAN_CA_FILE", raising=False)
     monkeypatch.delenv("MEDIAMAN_MQTT_HOST", raising=False)
 
 
@@ -174,6 +177,28 @@ def test_image_thumbnail(tmp_path, backend, monkeypatch):
     assert client.get(path, headers=_bearer(token)).data == preview.data
     store.deny("library", "reviewers")
     assert client.get(path, headers=_bearer(token)).status_code == 404
+
+
+def test_preview_after_rename(tmp_path, backend, monkeypatch):
+    """A corrected extension must replace a cached failure and reject a late stale result."""
+    store = Store(tmp_path)
+    store.create("library", public=True)
+    store.create_user("alice")
+    resource = store.import_media("library", "scene.mp4", BytesIO(b"image"), "alice")
+    path = f"/v1/resources/{resource}/thumbnail"
+    client = create_app(store).test_client()
+    monkeypatch.setattr("mediaman.poster.midpoint_jpeg", lambda chunks: b"")
+    monkeypatch.setattr("mediaman.poster.image_jpeg", lambda chunks: b"jpeg")
+    assert client.get(path).status_code == 404
+    assert store.video_poster(resource) == b""
+    store.rename_resource(resource, "scene.png")
+    assert store.video_poster(resource) is None
+    store.cache_video_poster(resource, b"", media_type="video/mp4")
+    assert client.get(path).data == b"jpeg"
+    store.rename_resource(resource, "renamed.png")
+    assert store.video_poster(resource) == b"jpeg"
+    store.rename_resource(resource, "renamed.mp4")
+    assert store.video_poster(resource) is None
 
 
 def test_web_permissions(tmp_path, backend):
@@ -712,8 +737,90 @@ def test_desktop_client(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [output]
 
 
+def test_client_config(tmp_path, monkeypatch):
+    """Resolve connection settings per invocation with Click's normal option precedence."""
+    monkeypatch.chdir(tmp_path)
+    config = Path(".mediaman.conf")
+    ca = Path("local root.crt")
+    ca.touch()
+    calls = []
+
+    def catalog(url, token, *, ca_file, require_tls):
+        """Capture the effective settings without connecting to a server."""
+        calls.append((url, ca_file))
+        return {"containers": {}}
+
+    monkeypatch.setattr("mediaman.cli.read_catalog", catalog)
+    monkeypatch.setattr(credentials, "read_token", lambda url: "saved-token")
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("http://127.0.0.1:8000", None)
+    config.write_text("url = https://pi.example\nca_file = local root.crt\n")
+    _run(tmp_path, "catalog")
+    _run(tmp_path, "list-containers", "--keyring")
+    assert calls[-2:] == [("https://pi.example", ca)] * 2
+
+    config.write_text('MEDIAMAN_URL=https://other.example\nMEDIAMAN_CA_FILE="~/root.crt"\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    Path("root.crt").touch()
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("https://other.example", tmp_path / "root.crt")
+    monkeypatch.setenv("MEDIAMAN_URL", "https://env.example")
+    monkeypatch.setenv("MEDIAMAN_CA_FILE", str(ca))
+    _run(tmp_path, "catalog")
+    assert calls[-1] == ("https://env.example", ca)
+    _run(tmp_path, "catalog", "--url", "https://flag.example", "--ca-file", "root.crt")
+    assert calls[-1] == ("https://flag.example", Path("root.crt"))
+
+    config.write_text("invalid setting\n")
+    result = CliRunner().invoke(_commands, ["catalog"])
+    assert result.exit_code != 0 and ".mediaman.conf" in result.output
+    assert "User" in _run(tmp_path, "list-users")
+
+
+def test_credential_destinations(tmp_path, monkeypatch):
+    """Reject untrusted destinations before opening a connection or prompting for a key."""
+    monkeypatch.chdir(tmp_path)
+    config = Path(".mediaman.conf")
+    config.write_text("url = http://media.example\n")
+    runner = CliRunner()
+    monkeypatch.setenv("MEDIAMAN_TOKEN", "reader-token")
+    monkeypatch.setenv("MEDIAMAN_ADMIN_TOKEN", "admin-token")
+    monkeypatch.setattr(http.client, "HTTPConnection", pytest.fail)
+    monkeypatch.setattr(http.client, "HTTPSConnection", pytest.fail)
+    result = runner.invoke(_commands, ["catalog"])
+    assert result.exit_code != 0 and "HTTPS" in result.output
+    with pytest.raises(click.BadParameter, match="HTTPS"):
+        read_catalog("http://media.example", "reader-token")
+
+    config.write_text("url = https://media.example\n")
+    for command in ("catalog", "transactions", "browser"):
+        result = runner.invoke(_commands, [command])
+        assert result.exit_code != 0 and "--url" in result.output
+        assert "reader-token" not in result.output and "admin-token" not in result.output
+    monkeypatch.delenv("MEDIAMAN_ADMIN_TOKEN")
+    result = runner.invoke(_commands, ["transactions"], input="admin-token\n")
+    assert result.exit_code != 0 and "--url" in result.output and "Administrator key" not in result.output
+
+    Path("root.crt").touch()
+    config.write_text("ca_file = root.crt\n")
+    result = runner.invoke(_commands, ["catalog", "--url", "https://media.example"])
+    assert result.exit_code != 0 and "--ca-file" in result.output
+
+    def catalog(url, token, *, ca_file, require_tls):
+        """Capture the authorized request after explicit settings override the directory."""
+        assert (url, token, ca_file) == ("https://trusted.example", "reader-token", Path("root.crt"))
+        return {"containers": {}}
+
+    monkeypatch.setattr("mediaman.cli.read_catalog", catalog)
+    config.write_text("url = https://media.example\nca_file = root.crt\n")
+    monkeypatch.setenv("MEDIAMAN_URL", "https://trusted.example")
+    monkeypatch.setenv("MEDIAMAN_CA_FILE", "root.crt")
+    assert runner.invoke(_commands, ["catalog"]).exit_code == 0
+
+
 def test_keyring_transfers(tmp_path, monkeypatch):
     """Exercise the CLI, streamed multipart request and download against the Flask API."""
+    monkeypatch.chdir(tmp_path)
     store = Store(tmp_path)
     store.create("library")
     store.create_user("alice")
@@ -825,6 +932,7 @@ def test_directory_access(tmp_path, backend):
 
 def test_transaction_cli(tmp_path, monkeypatch):
     """Send CLI history requests to the server without opening a local database."""
+    monkeypatch.chdir(tmp_path)
     store = Store(tmp_path)
     store.create_user("reader")
     token = store.issue_token("reader")
@@ -927,6 +1035,38 @@ def test_transaction_access(tmp_path, backend):
     headers = {"Authorization": "Bearer invalid-token"}
     assert client.get("/v1/catalog", headers=headers).status_code == 401
     assert "invalid-token" not in json.dumps(store.transactions())
+
+
+def test_sqlite_access_during_write(tmp_path):
+    """Keep reads and history available while another connection holds the writer lock."""
+    store = Store(tmp_path, "sqlite")
+    store.create("library", public=True)
+    store.create_user("alice")
+    resource = store.import_media("library", "note.txt", BytesIO(b"sample"), "alice")
+    client = create_app(store).test_client()
+    url = f"/v1/resources/{resource}"
+    with store._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE resources SET size = 0 WHERE id = ?", (resource,))
+        assert client.get(url).data == b"sample"
+        part = client.get(url, headers={"Range": "bytes=1-2"})
+        assert part.status_code == 206 and part.data == b"am"
+        events = store.transactions(resource_id=resource)
+        assert [event["action"] for event in events] == ["read_media", "read_media", "import"]
+        assert events[0]["details"]["range"] == "bytes 1-2/6"
+        output = BytesIO()
+        assert store.export_transactions(output, resource_id=resource) == 3
+        assert [row["id"] for row in csv.DictReader(StringIO(output.getvalue().decode()))] == [
+            event["id"] for event in events
+        ]
+        writer.rollback()
+
+    # A restart recovers the records even if there was no later HTTP request.
+    reopened = Store(tmp_path, "sqlite")
+    assert reopened.transactions(resource_id=resource) == events
+    with reopened._connect() as db:
+        assert audit.read(db, resource_id=resource) == events
+    assert Store(tmp_path, "sqlite").transactions(resource_id=resource) == events
 
 
 def test_transaction_pagination_and_rollback(tmp_path, backend, monkeypatch):
@@ -1491,8 +1631,14 @@ def test_migrate_sqlite(tmp_path, postgres):
     source.allow("library", "readers", manage=True, upload=True)
     copied = source.transfer_resource(resource_id, "archive", copy=True)
     path.unlink()
+    # Migration must include access events still waiting for a catalog write.
+    with source._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert create_app(source).test_client().get(f"/v1/resources/{copied}").data == b"secret"
+    history = source.transactions()
+    assert history[0]["action"] == "read_media"
     _run(tmp_path, "migrate-sqlite")
-    assert Store(tmp_path).transactions()[1:] == source.transactions()
+    assert Store(tmp_path).transactions()[1:] == history == source.transactions()
     assert Store(tmp_path).directory()["users"] == source.directory()["users"]
     digest = hashlib.sha256(token.encode()).digest()
     assert Store(tmp_path).container_access(digest)["library"]["can_upload"]

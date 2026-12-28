@@ -20,6 +20,21 @@ mediaman --help
 
 In a new terminal, return to the project directory and run `source .venv/bin/activate` before using the CLI.
 
+## Set a server for the current directory
+
+Create `.mediaman.conf` in the directory where you run the client. For a Raspberry Pi with a private certificate, use the HTTPS address on its certificate and the path to the trusted root certificate.
+
+```ini
+url = https://192.168.1.50
+ca_file = ~/.config/mediaman/raspi4b-dev.crt
+```
+
+Each setting is optional. Relative certificate paths start in the current directory. The client also accepts `MEDIAMAN_URL` and `MEDIAMAN_CA_FILE` as keys. Command-line options take precedence over environment variables, followed by the file and built-in defaults.
+
+The browser, picker, anonymous catalog, transfers and `list-*` commands with `--keyring` use these settings. For example, run `mediaman list-files --keyring` to use the saved token for the configured server.
+
+When using `MEDIAMAN_TOKEN` or running `mediaman transactions`, specify the server with `--url` or `MEDIAMAN_URL` if the directory file sets a URL. For HTTPS, also specify any private CA with `--ca-file` or `MEDIAMAN_CA_FILE`. This keeps a directory file from choosing the destination or certificate for those credentials. The default loopback server works without extra settings. Remote authenticated requests require HTTPS.
+
 ## Browse with the desktop client
 
 Install MediaMan on your computer and use Python with Tkinter. On Ubuntu, the system Python package is `python3-tk`. The desktop client uses the server's HTTP API and needs no local catalog.
@@ -294,7 +309,7 @@ Each `mediaman add CONTAINER FILE --creator USER` copies the file and prints a n
 
 ### Backup and restore
 
-For PostgreSQL, use `pg_dump` to back up the database and `pg_restore` for a custom-format backup. For SQLite, stop the server and pause administrative commands before copying `catalog.sqlite3`. For a catalog from before database media storage, include the original `files/` directory too. Restore to a separate database or directory and point the server at it. A backup includes the media, token digests and permissions at the time of the backup.
+For PostgreSQL, use `pg_dump` to back up the database and `pg_restore` for a custom-format backup. For SQLite, stop the server and pause administrative commands before copying `catalog.sqlite3` and `pending-audit.sqlite3` if present. The second file holds access records waiting for a catalog write. For a catalog from before database media storage, include the original `files/` directory too. Restore to a separate database or directory and point the server at it. A backup includes the media, token digests and permissions at the time of the backup.
 
 ### Migrate to PostgreSQL
 

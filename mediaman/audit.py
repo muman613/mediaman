@@ -4,6 +4,8 @@ import csv
 import json
 import os
 import pwd
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from io import StringIO
 from typing import NamedTuple
@@ -66,6 +68,36 @@ def record(db, actor, action, *, container=None, resource=None, copy_id=None, **
          *actor, action, resource.get("container", container), resource.get("id"),
          resource.get("filename"), copy_id, json.dumps(details)),
     )
+
+
+def record_pending(path, actor, action, **details):
+    """Persist an access event independently of a busy SQLite catalog."""
+    with closing(sqlite3.connect(path)) as db, db:
+        for statement in SCHEMA.strip().split(";"):
+            if statement:
+                db.execute(statement)
+        record(db, actor, action, **details)
+
+
+def attach_pending(db, path, *, merge=False):
+    """Merge pending events in the caller's write transaction or expose them to a reader."""
+    if not path.is_file():
+        return
+    db.execute("ATTACH DATABASE ? AS pending", (str(path),))
+    # A reader may arrive between file creation and the first committed event.
+    if not db.execute("SELECT 1 FROM pending.sqlite_master WHERE name = 'transaction_log'").fetchone():
+        return
+    if not db.execute("SELECT 1 FROM pending.transaction_log LIMIT 1").fetchone():
+        return
+    if merge:
+        # Stable IDs make replay safe even if a previous merge was interrupted.
+        db.execute("""INSERT INTO main.transaction_log SELECT * FROM pending.transaction_log
+                      WHERE true ON CONFLICT(id) DO NOTHING""")
+        db.execute("DELETE FROM pending.transaction_log")
+    else:
+        # A history request can run while the catalog writer is still busy.
+        db.execute("""CREATE TEMP VIEW transaction_log AS
+                      SELECT * FROM main.transaction_log UNION SELECT * FROM pending.transaction_log""")
 
 
 _COLUMNS = (

@@ -273,6 +273,8 @@ Each operation opens a database connection. PostgreSQL uses psycopg2 and SQLite 
 
 Catalog writes append their log entry in the same database transaction. The log keeps names and IDs as snapshots without foreign keys. The HTTP response hook records reads and rejected requests separately, using the identity from the authorization query. It records the response before streaming and excludes health probes and static files. Application credentials and session values stay out of the log. See [Review the transaction log](user-guide.md#review-the-transaction-log).
 
+If another SQLite writer holds the catalog lock, the response hook commits the event to `pending-audit.sqlite3` in the same directory. History queries, CSV exports and migration include pending events. The next successful access write or catalog opening merges them by ID into `transaction_log`. Keep both files together when [backing up SQLite](user-guide.md#backup-and-restore).
+
 `Store.add`, `Store.import_media` and `Store.user_upload` accept optional `folder` and `description` keywords. Existing catalogs gain a `folder` column with an empty string for root files. Each import generates a UUID and writes the resource, creator, description and media in one transaction. The payload is split into 1 MiB chunks so imports and playback can use bounded memory. A failed import rolls back all rows. The [migration command](user-guide.md#migrate-to-postgresql) also accepts the older file-backed SQLite layout.
 
 `Store.transfer_resource` updates a resource's container and folder for a move. A copy inserts a new resource and a reference to the existing media. The last deletion reclaims its chunks. The migration copies each shared media object once.

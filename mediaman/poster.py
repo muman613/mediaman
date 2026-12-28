@@ -21,7 +21,7 @@ def thumbnail(store, resource):
         try:
             chunks = store.stream(resource_id, 0, resource["size"])
             jpeg = midpoint_jpeg(chunks) if category == "video" else image_jpeg(chunks)
-            store.cache_video_poster(resource_id, jpeg)
+            store.cache_video_poster(resource_id, jpeg, media_type=resource["media_type"])
         except (OSError, subprocess.TimeoutExpired):
             abort(503)
         except psycopg2.errors.ForeignKeyViolation:
