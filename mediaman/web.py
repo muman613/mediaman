@@ -12,7 +12,7 @@ from flask import (
 )
 
 from .audit import ADMIN, Actor
-from .metadata import MEDIA_TYPES, kind, size_label
+from .metadata import MEDIA_TYPES, kind, media_details, size_label
 from .poster import thumbnail
 from .store import _digest, folder_paths
 
@@ -154,8 +154,9 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
             upload_targets=targets,
         )
 
-    def resource_for_browser(resource_id):
-        matches = store.browse(g.digest, admin=g.admin, resource_id=resource_id)
+    def resource_for_browser(resource_id, *, include_report=False):
+        matches = store.browse(g.digest, admin=g.admin, resource_id=resource_id,
+                               include_report=include_report)
         if not matches:
             abort(404)
         return matches[0]
@@ -163,13 +164,14 @@ def register_web(app, store, serve_media, admin_digest, export_csv):
     @web.get("/resources/<resource_id>")
     def detail(resource_id):
         """Display the resource and the actions allowed by the user's profiles."""
-        resource = resource_for_browser(resource_id)
+        resource = resource_for_browser(resource_id, include_report=True)
         g.resource = resource
         g.action = "view_details"
         targets = {}
         if g.admin or resource["can_manage"]:
             _, targets = container_options()
-        return render_template("detail.html", resource=resource, targets=targets)
+        properties = media_details(resource["ffprobe"]) if resource.get("ffprobe") else None
+        return render_template("detail.html", resource=resource, targets=targets, properties=properties)
 
     @web.get("/media/<resource_id>")
     def media(resource_id):

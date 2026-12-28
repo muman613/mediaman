@@ -16,6 +16,8 @@ import psycopg2
 from psycopg2.extras import DictCursor
 
 from . import audit
+from .metadata import media_summary
+from .probe import probe
 
 _CHUNK_SIZE = 1024 * 1024
 # Retain legacy grants for migration. A file grant must never expand to a whole container.
@@ -58,6 +60,11 @@ CREATE TABLE IF NOT EXISTS resource_descriptions (
 CREATE TABLE IF NOT EXISTS media_objects (
     id TEXT PRIMARY KEY,
     modified BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_metadata (
+    media_id TEXT PRIMARY KEY REFERENCES media_objects(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    report TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS resource_media (
     resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,
@@ -138,7 +145,8 @@ SELECT p.name AS container_name, p.public, p.username, p.legacy_client,
        r.container || '/' || CASE WHEN r.folder = '' THEN '' ELSE r.folder || '/' END
            || r.filename AS path,
        creator.username AS creator, COALESCE(info.description, '') AS description,
-       p.can_manage
+       p.can_manage, metadata.summary,
+       CASE WHEN ? <> 0 THEN metadata.report END AS report
 FROM principal AS p
 LEFT JOIN resources AS r ON r.container = p.name
     AND (CAST(? AS TEXT) IS NULL OR r.id = ?)
@@ -154,6 +162,7 @@ LEFT JOIN resource_creators AS creator ON creator.resource_id = r.id
 LEFT JOIN resource_descriptions AS info ON info.resource_id = r.id
 LEFT JOIN resource_media AS link ON link.resource_id = r.id
 LEFT JOIN media_objects AS media ON media.id = link.media_id
+LEFT JOIN media_metadata AS metadata ON metadata.media_id = link.media_id
 ORDER BY r.container, r.folder, r.filename, r.id
 """
 
@@ -171,6 +180,10 @@ def _resource_metadata(row):
     """Project the same file metadata for the local CLI and HTTP listings."""
     metadata = {key: row[key] for key in _RESOURCE_FIELDS}
     metadata["last_modified"] = _last_modified(row)
+    if row["summary"]:
+        metadata["properties"] = json.loads(row["summary"])
+    if row["report"]:
+        metadata["ffprobe"] = json.loads(row["report"])
     return metadata
 
 
@@ -350,10 +363,74 @@ class Store:
         media_id = uuid4().hex
         db.execute("INSERT INTO media_objects VALUES (?, ?)", (media_id, modified))
         db.execute("INSERT INTO resource_media VALUES (?, ?)", (resource_id, media_id))
-        while chunk := source.read(_CHUNK_SIZE):
-            db.execute("INSERT INTO media_chunks VALUES (?, ?, ?)", (media_id, size, chunk))
-            size += len(chunk)
+
+        def chunks():
+            nonlocal size
+            while chunk := source.read(_CHUNK_SIZE):
+                db.execute("INSERT INTO media_chunks VALUES (?, ?, ?)", (media_id, size, chunk))
+                size += len(chunk)
+                yield chunk
+
+        report = probe(chunks())
+        if report:
+            self._save_metadata(db, media_id, report)
         return size
+
+    def _save_metadata(self, db, media_id, report):
+        """Store the listing summary and detailed report together, once per object."""
+        return db.execute(
+            """INSERT INTO media_metadata (media_id, summary, report) VALUES (?, ?, ?)
+               ON CONFLICT (media_id) DO NOTHING""",
+            (media_id, json.dumps(media_summary(report)), json.dumps(report)),
+        ).rowcount
+
+    def index_metadata(self):
+        """Probe existing objects without holding a database write lock during FFprobe."""
+        with self._connect() as db:
+            pending = db.execute(
+                """SELECT link.media_id, MAX(r.size)
+                   FROM resource_media AS link JOIN resources AS r ON r.id = link.resource_id
+                   LEFT JOIN media_metadata AS metadata ON metadata.media_id = link.media_id
+                   WHERE metadata.media_id IS NULL GROUP BY link.media_id"""
+            ).fetchall()
+        indexed = 0
+        for media_id, size in pending:
+            report = probe(self._object_chunks(media_id, size))
+            if not report:
+                continue
+            with self._connect() as db:
+                # Serialize with deletion of the last reference and other indexers.
+                if self.backend == "sqlite":
+                    db.execute("BEGIN IMMEDIATE")
+                lock = " FOR UPDATE" if self.backend == "postgresql" else ""
+                if not db.execute("SELECT id FROM media_objects WHERE id = ?" + lock,
+                                  (media_id,)).fetchone():
+                    continue
+                if self._save_metadata(db, media_id, report):
+                    containers = db.execute(
+                        """SELECT DISTINCT r.container FROM resources AS r
+                           JOIN resource_media AS link ON r.id = link.resource_id
+                           WHERE link.media_id = ?""", (media_id,)
+                    ).fetchall()
+                    _changed(db, *(row[0] for row in containers))
+                    indexed += 1
+        self.record_access(audit.LOCAL, "index_metadata", count=indexed)
+        return indexed
+
+    def _object_chunks(self, media_id, size):
+        """Read by object ID so deleting one of several copies cannot interrupt indexing."""
+        with self._connect(streaming=True) as db:
+            for position in range(0, size, _CHUNK_SIZE):
+                row = db.execute(
+                    "SELECT data FROM media_chunks WHERE media_id = ? AND position = ?",
+                    (media_id, position),
+                ).fetchone()
+                if not row or len(row[0]) != min(_CHUNK_SIZE, size - position):
+                    # A concurrent deletion can remove the final reference mid-read.
+                    if not db.execute("SELECT id FROM media_objects WHERE id = ?", (media_id,)).fetchone():
+                        return
+                    raise OSError(f"Missing media data for {media_id}")
+                yield bytes(row[0])
 
     def migrate_sqlite(self):
         """Copy a legacy or blob-backed SQLite catalog into empty PostgreSQL."""
@@ -388,6 +465,9 @@ class Store:
                         db.execute(f"INSERT INTO {table} VALUES ({placeholders})", row)
             if "media_objects" in tables:
                 self._copy_media(old, db, shared="resource_media" in tables)
+                if "media_metadata" in tables:
+                    for row in old.execute("SELECT media_id, summary, report FROM media_metadata"):
+                        db.execute("INSERT INTO media_metadata VALUES (?, ?, ?)", row)
             else:
                 for resource_id, size in old.execute("SELECT id, size FROM resources"):
                     self._import_legacy(db, self.root, resource_id, size)
@@ -972,13 +1052,20 @@ class Store:
                 position += _CHUNK_SIZE
                 offset = 0
 
-    def browse(self, digest: bytes, *, admin: bool, resource_id: str | None = None) -> list[dict]:
+    def browse(self, digest: bytes, *, admin: bool, resource_id: str | None = None,
+               include_report=False) -> list[dict]:
         """Read browser metadata across containers using the API's visibility rules."""
         with self._connect() as db:
-            rows = self._visible_rows(db, digest, None, resource_id, admin)
-        return [dict(row, last_modified=_last_modified(row)) for row in rows if row["id"] is not None]
+            rows = self._visible_rows(db, digest, None, resource_id, admin, include_report=include_report)
+        resources = []
+        for row in rows:
+            if row["id"] is not None:
+                resource = dict(row, **_resource_metadata(row))
+                del resource["summary"], resource["report"]
+                resources.append(resource)
+        return resources
 
-    def _visible_rows(self, db, digest, container, resource_id, admin, path=None):
+    def _visible_rows(self, db, digest, container, resource_id, admin, path=None, *, include_report=False):
         # Resolve a global ID to its container in the same snapshot as the permission check.
         global_id = resource_id if container is None else None
         folder = filename = None
@@ -986,7 +1073,7 @@ class Store:
             folder, _, filename = path.rpartition("/")
         params = (
             digest, digest, container, global_id, global_id,
-            resource_id, resource_id, folder, folder, filename, int(admin),
+            int(include_report), resource_id, resource_id, folder, folder, filename, int(admin),
         )
         return db.execute(_VISIBLE, params).fetchall()
 
@@ -1049,10 +1136,11 @@ class Store:
         _, resources = self.api_resources(container, token, resource_id)
         return resources
 
-    def api_resources(self, container, token, resource_id=None, *, path=None):
+    def api_resources(self, container, token, resource_id=None, *, path=None, include_report=False):
         """Resolve a container listing, an exact relative path or a scoped or global ID."""
         with self._connect() as db:
-            rows = self._visible_rows(db, _digest(token), container, resource_id, False, path)
+            rows = self._visible_rows(db, _digest(token), container, resource_id, False, path,
+                                      include_report=include_report)
         if not rows:
             raise LookupError("Resource or container not found")
         principal = rows[0]

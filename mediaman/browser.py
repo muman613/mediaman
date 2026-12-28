@@ -13,7 +13,7 @@ import click
 
 from . import credentials
 from .client import AccessDenied, download_resource, library_changed, read_catalog, server_origin
-from .metadata import MEDIA_TYPES, kind, size_label
+from .metadata import MEDIA_TYPES, kind, properties_label, size_label
 
 _INK = "#182439"
 _BLUE = "#2059dc"
@@ -441,6 +441,7 @@ class Browser:
                justify="left").pack(fill="x", pady=(0, 16))
         for title, value in (
             ("Path", item["path"]), ("Type", item["media_type"]), ("Size", size_label(item["size"])),
+            ("Media properties", properties_label(item)),
             ("Modified", item["last_modified"]), ("Creator", item["creator"]),
             ("Description", item["description"]), ("ID", item["id"]),
         ):

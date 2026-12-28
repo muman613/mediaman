@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from . import credentials
 from .client import read_catalog, read_thumbnail, server_origin
-from .metadata import kind, size_label
+from .metadata import kind, properties_label, size_label
 from .store import _media_type, _validate_folder
 
 
@@ -254,8 +254,9 @@ class Picker(QDialog):
         if not item:
             return
         resource = item.data(Qt.UserRole)
-        self.description.setText(f"{resource['filename']}\n{size_label(resource['size'])}\n"
-                                 f"{resource.get('description', '')}")
+        lines = (resource["filename"], size_label(resource["size"]), properties_label(resource),
+                 resource.get("description", ""))
+        self.description.setText("\n".join(filter(None, lines)))
         if kind(resource["media_type"]) not in ("image", "video"):
             self.image.setText("Preview unavailable")
             return

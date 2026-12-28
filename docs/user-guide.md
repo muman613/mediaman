@@ -86,6 +86,14 @@ If the folder already contains `clip.mp4`, a web or API upload uses the first av
 
 For a local import, run `mediaman add library clip.mp4 --creator alice --folder trips/2026`. Use `mediaman list-files library` to see the paths, IDs and modification times. Both `list-files` and `catalog` use the time zone of the computer running the CLI and include the offset for the date shown. Local imports use the source file's modification time. Browser and API uploads use the upload time.
 
+### Inspect media properties
+
+Open a resource in the web library and look below the preview for **Media properties**. The page shows the detected format, duration, bitrate and track count. Each track has its own details, including video dimensions and frame rate or audio channels and sample rate. When available, the page also shows track lengths, languages and encoder tags. Expand **Full FFprobe report** for the original fields, including chapter and stream data.
+
+MediaMan runs `ffprobe` on imports and uploads. Install FFmpeg on the machine running the import or server. The Docker image includes it. Files remain usable when the tool is missing or cannot identify the content. MediaMan limits inspection to standalone formats such as MP4, Matroska, WAV and PNG. Copies share the report and renaming a file preserves it.
+
+To inspect existing files, run `mediaman index-metadata` with the same database settings as your server. The command checks objects without reports and skips those already indexed. It uses temporary disk space for one file at a time. The desktop browser, picker, `list-files` and `catalog` show a shorter summary.
+
 ### Rename a resource
 
 Open the resource, select **Rename**, enter the new filename and select **Save filename**. The CLI equivalent is `mediaman rename RESOURCE_ID NEW_FILENAME`. The resource keeps its ID and content. MediaMan uses the new extension to determine the media type.

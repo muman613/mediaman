@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from email.message import Message
+from pathlib import Path
 from uuid import uuid4
 
 import click
@@ -91,6 +92,85 @@ def _web_login(client, token):
     assert response.status_code == 303
     with client.session_transaction() as session:
         return session["csrf"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="Requires FFmpeg")
+def test_media_properties(tmp_path, backend):
+    """Preserve separate track lengths and tags, including across copies and renames."""
+    source = tmp_path / "clip.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=128x72:r=24:d=2",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.5",
+        "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "pcm_s16le",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=spa",
+        "-metadata", "title=Test <script>", str(source),
+    ], check=True)
+    store = Store(tmp_path)
+    store.create("library")
+    store.create("archive", public=True)
+    store.create_user("alice")
+    store.create_profile("editors")
+    store.assign("alice", "editors")
+    store.allow("library", "editors", upload=True)
+    token = store.issue_token("alice")
+    client = create_app(store).test_client()
+    with source.open("rb") as stream:
+        response = client.post("/v1/containers/library/resources", headers=_bearer(token),
+                               data={"file": (stream, "clip.mkv")})
+    assert response.status_code == 201
+    resource = response.json["id"]
+    path = f"/v1/resources/{resource}/metadata"
+    assert client.get(path).status_code == 401
+    report = client.get(path, headers=_bearer(token)).json["ffprobe"]
+    assert "filename" not in report["format"]
+    assert report["streams"][1]["tags"]["ENCODER"].endswith("pcm_s16le")
+    assert report["streams"][2]["sample_rate"] == "48000"
+    assert report["streams"][0]["disposition"]["attached_pic"] == 0
+    item = client.get("/v1/catalog", headers=_bearer(token)).json["containers"]["library"]["resources"][0]
+    assert item["properties"]["Tracks"] == 3
+    assert item["properties"]["Duration"] == "0:00:02.000"
+    assert "ffprobe" not in item
+    _web_login(client, token)
+    detail = client.get(f"/resources/{resource}").data
+    for value in ("128 × 72", "24 fps", "Audio #1", "Audio #2", "0:00:01.000", "0:00:01.500",
+                  "44100 Hz", "48000 Hz", "eng", "spa", "Full FFprobe report", "Test &lt;script&gt;"):
+        assert value.encode() in detail
+    assert b"Test <script>" not in detail
+    store.deny("library", "editors")
+    assert client.get(path, headers=_bearer(token)).status_code == 404
+    copied = store.transfer_resource(resource, "archive", copy=True)
+    store.rename_resource(copied, "clip.bin")
+    store.delete_resource(resource)
+    assert client.get(f"/v1/resources/{copied}/metadata").json["ffprobe"] == report
+    store.delete_resource(copied)
+    with store._connect() as db:
+        assert db.execute("SELECT count(*) FROM media_metadata").fetchone()[0] == 0
+
+
+def test_index_metadata(tmp_path, backend, monkeypatch):
+    """Missing FFprobe never blocks imports, and indexing visits a shared object once."""
+    store = Store(tmp_path)
+    store.create("library", public=True)
+    store.create_user("alice")
+    image = Path(__file__).parents[1] / "mediaman/static/cover.webp"
+
+    def missing_ffprobe(*args, **kwargs):
+        raise FileNotFoundError("ffprobe")
+
+    with monkeypatch.context() as missing:
+        missing.setattr("mediaman.probe.subprocess.run", missing_ffprobe)
+        original = store.add("library", image, "alice")
+    copy = store.transfer_resource(original, "library", copy=True, folder="copies")
+    client = create_app(store).test_client()
+    path = f"/v1/resources/{copy}/metadata"
+    assert client.get(path).json["ffprobe"] is None
+    assert client.get(f"/v1/resources/{original}").data == image.read_bytes()
+    if shutil.which("ffprobe"):
+        assert _run(tmp_path, "index-metadata") == "Indexed 1 media objects."
+        assert client.get(path).json["ffprobe"]["streams"][0]["codec_name"] == "webp"
+        assert store.visible("library", "", copy)[0]["properties"]["Image"].startswith("webp · ")
+        assert store.index_metadata() == 0
 
 
 @pytest.mark.skipif(
@@ -1343,7 +1423,8 @@ def test_upgrade_media_objects(tmp_path, backend):
         db.execute("ALTER TABLE users DROP COLUMN disabled")
         db.execute("DROP INDEX resources_by_path")
         db.execute("ALTER TABLE resources DROP COLUMN folder")
-        for table in ("media_chunks", "resource_media", "media_objects", "container_permissions"):
+        for table in ("media_metadata", "media_chunks", "resource_media", "media_objects",
+                      "container_permissions"):
             db.execute(f"DROP TABLE {table}")
         db.execute("""CREATE TABLE media_objects (
                       resource_id TEXT PRIMARY KEY REFERENCES resources(id), modified BIGINT NOT NULL)""")
@@ -1424,6 +1505,10 @@ def test_migrate_sqlite(tmp_path, postgres):
                              folder="work/drafts")
     source.allow("library", "readers", manage=True, upload=True)
     copied = source.transfer_resource(resource_id, "archive", copy=True)
+    image = Path(__file__).parents[1] / "mediaman/static/cover.webp"
+    image_id = source.add("archive", image, "alice")
+    metadata_path = f"/v1/resources/{image_id}/metadata"
+    before = create_app(source).test_client().get(metadata_path).json
     path.unlink()
     _run(tmp_path, "migrate-sqlite")
     assert Store(tmp_path).transactions()[1:] == source.transactions()
@@ -1435,8 +1520,9 @@ def test_migrate_sqlite(tmp_path, postgres):
     assert client.get(url).status_code == 401
     assert client.get(url, headers=_bearer(token)).data == b"secret"
     assert client.get(f"/v1/containers/archive/resources/{copied}").data == b"secret"
+    assert client.get(metadata_path).json == before
     with Store(tmp_path)._connect() as db:
-        assert db.execute("SELECT count(*) FROM media_objects").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM media_objects").fetchone()[0] == 2
     assert Store(tmp_path).visible("library", token)[0]["description"] == "Private document"
     assert Store(tmp_path).visible("library", token)[0]["path"] == "library/work/drafts/document.txt"
     assert Store(tmp_path).permissions("library") == source.permissions("library")
