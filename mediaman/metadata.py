@@ -9,6 +9,11 @@ MEDIA_TYPES = {
 }
 
 
+def properties_label(item):
+    """Display the compact catalog properties in client listings."""
+    return " · ".join(f"{key} {value}" for key, value in item.get("properties", {}).items())
+
+
 def kind(media_type):
     """Group a MIME type into a library category."""
     category = media_type.split("/", 1)[0]
@@ -138,8 +143,3 @@ def media_summary(report):
                 fields[key] for key in ("Codec", "Resolution", "Layout", "Sample rate") if key in fields
             )
     return summary
-
-
-def properties_label(item):
-    """Display the compact catalog properties in desktop clients."""
-    return " · ".join(f"{key} {value}" for key, value in item.get("properties", {}).items())
