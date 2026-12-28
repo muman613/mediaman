@@ -21,12 +21,15 @@ Send `Authorization: Bearer <token>` on **every** private request, including met
 | `POST /v1/containers/{container}/resources` | `201` with the new resource ID and a `Location` header. |
 | `GET /v1/containers/{container}/resources/{id}` | `200` for the complete file or `206` for a byte range. |
 | `GET /v1/resources/{id}` | Read the file by its stable ID in its current container. |
+| `DELETE /v1/resources/{id}` | Delete a file by ID with a user bearer token and management permission. |
 | `GET /v1/resources/{id}/metadata` | Read the stored FFprobe report with the same access checks as the file. |
 | `GET /v1/resources/{id}/thumbnail` | Get a JPEG preview with the same access checks as the original. |
 | `GET /v1/containers/{container}/by-path/{relative_path}` | Read the file by its folder path and filename. |
 | `HEAD /v1/containers/{container}/resources/{id}` | File headers without a response body. |
 
 Each resource listing returns the visible set in folder, filename and ID order, without pagination. Pass `?folder=trips%2F2026` for files directly in that folder or `?folder=` for files at the root. The `folders` array lists all visible folder paths in the container, including ancestors, even with a filter.
+
+The delete endpoint checks management permission in the resource's current container at the time of deletion. It returns 204 on success, 401 for a missing or invalid user token, 403 for insufficient permission and 404 for an unknown resource. The server logs the deletion once and retains shared media until the last reference is removed.
 
 ### Read transaction history
 
@@ -109,7 +112,7 @@ mediaman upload --url https://media.example --progress --folder scenes --filenam
 
 Download writes the file after all bytes arrive. Upload prints the server receipt on stdout. With `--progress`, each command reports `progress BYTES TOTAL` lines on stderr. A total of zero indicates an unknown or empty length. Wait for a successful exit before deleting temporary files.
 
-The picker requests previews on selection. `GET /v1/resources/{id}/thumbnail` uses the regular resource authorization, including for cached previews. FFmpeg scales a supported raster image to fit 480 × 480 pixels or extracts a video midpoint frame up to 960 × 960 pixels. The response is JPEG. Unsupported, missing, hidden or undecodable resources return 404. Missing extraction tools and timeouts return 503.
+The desktop browser requests previews for visible image and video tiles. The picker requests previews on selection. `GET /v1/resources/{id}/thumbnail` uses the regular resource authorization, including for cached previews. FFmpeg scales a supported raster image to fit 480 × 480 pixels or extracts a video midpoint frame up to 960 × 960 pixels. The response is JPEG. Unsupported, missing, hidden or undecodable resources return 404. Missing extraction tools and timeouts return 503.
 
 ### Resource metadata
 

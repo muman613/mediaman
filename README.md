@@ -10,9 +10,9 @@ MediaMan serves video, audio, text, documents and other files to applications. O
 
 After [installing MediaMan](#development-setup), run `mediaman --backend sqlite serve` for a local SQLite catalog or `mediaman serve` for the default PostgreSQL database. Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) and enter the administrator key printed in the terminal. Readers sign in with their own user tokens. See the [web walkthrough](docs/user-guide.md#use-the-web-interface).
 
-To explore a remote library with a user token, run `mediaman browser --url https://media.home.arpa`. The [desktop client](docs/user-guide.md#browse-with-the-desktop-client) displays containers and folders as tiles and lets you inspect and download files.
+Install the PySide6 desktop tools with `python -m pip install -e '.[picker]'`. To explore a remote library with a user token, run `mediaman browser --url https://media.home.arpa`. The [desktop client](docs/user-guide.md#browse-with-the-desktop-client) displays thumbnails, opens read-only copies and lets you download files.
 
-For application integration on Linux, install `python -m pip install -e '.[picker]'`. The [PySide6 picker](docs/programmer-guide.md#select-media-from-an-application) previews images and video stills, selects inputs or writable destinations, and uses the MediaMan token in GNOME Keyring.
+For application integration on Linux, the [PySide6 picker](docs/programmer-guide.md#select-media-from-an-application) previews images and video stills, selects inputs or writable destinations, and uses the MediaMan token in GNOME Keyring.
 
 HTTP gives applications standard clients, conditional requests and byte ranges for seeking in media. The development server listens on loopback. For remote access, run the Flask application behind a production WSGI server and an HTTPS endpoint to protect bearer tokens and content in transit.
 

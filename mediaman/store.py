@@ -954,7 +954,8 @@ class Store:
             raise ValueError("Resource no longer exists.")
         if digest is not None:
             username = self._require_permission(db, resource["container"], digest, upload=False)
-            actor = audit.Actor(username, "user", "web")
+            channel = "web" if actor is audit.LOCAL else actor.channel
+            actor = audit.Actor(username, "user", channel)
         return dict(resource), actor
 
     def transfer_resource(

@@ -57,7 +57,7 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
         if request.method == "OPTIONS" or (endpoint == "web.login" and request.method != "POST"):
             return response
         # Successful writes already have a record in the mutation's database transaction.
-        if request.method == "POST" and response.status_code < 400 and endpoint not in {
+        if request.method in ("POST", "DELETE") and response.status_code < 400 and endpoint not in {
             "web.login", "web.logout",
         }:
             return response
@@ -244,6 +244,22 @@ def create_app(root: Path | Store, *, admin_key: str | None = None) -> Flask:
             abort(404)
         g.resource = matches[0]
         return {"id": resource_id, "ffprobe": g.resource.get("ffprobe")}
+
+    @app.delete("/v1/resources/<resource_id>")
+    def delete_resource(resource_id):
+        """Recheck the user's management grant in the transaction that deletes the resource."""
+        digest = _digest(bearer_token())
+        username = store.identify(digest)
+        if not username:
+            abort(401)
+        g.actor = Actor(username, "user", "api")
+        try:
+            store.delete_resource(resource_id, digest=digest, actor=g.actor)
+        except PermissionError:
+            abort(403)
+        except ValueError:
+            abort(404)
+        return "", 204
 
     @app.get("/v1/resources/<resource_id>/thumbnail")
     def preview(resource_id):

@@ -43,7 +43,7 @@ def server_origin(url, *, require_tls=False):
 
 @contextmanager
 def server_response(url, path, token, *, administrator=False, ca_file=None, require_tls=False,
-                    timeout=10, upload=None, progress=None):
+                    timeout=10, upload=None, progress=None, method="GET"):
     """Read a single server response without forwarding credentials on redirects."""
     origin = urlsplit(server_origin(url, require_tls=bool(token) or administrator or require_tls))
     headers = {}
@@ -57,7 +57,7 @@ def server_response(url, path, token, *, administrator=False, ca_file=None, requ
             options["context"] = ssl.create_default_context(cafile=ca_file)
         connection = connect(origin.hostname, origin.port, timeout=timeout, **options)
         if upload is None:
-            connection.request("GET", path, headers=headers)
+            connection.request(method, path, headers=headers)
         else:
             source, folder, filename = upload
             boundary = uuid.uuid4().hex
@@ -85,7 +85,8 @@ def server_response(url, path, token, *, administrator=False, ca_file=None, requ
         response = connection.getresponse()
         if response.status == 401:
             raise AccessDenied("MediaMan returned HTTP 401. Check your token and reconnect.")
-        if response.status != (201 if upload else 200):
+        expected = 201 if upload else 204 if method == "DELETE" else 200
+        if response.status != expected:
             raise click.ClickException(f"MediaMan returned HTTP {response.status} {response.reason}")
         yield response
     except (OSError, http.client.HTTPException, ValueError) as error:
@@ -154,6 +155,13 @@ def download_resource(url, token, resource_id, output, *, ca_file=None, progress
     path = "/v1/resources/" + quote(resource_id, safe="")
     with server_response(url, path, token, ca_file=ca_file, require_tls=True) as response:
         save_response(response, output, "file download", progress=progress)
+
+
+def delete_resource(url, token, resource_id, *, ca_file=None):
+    """Delete a resource by ID using the current user's management grant."""
+    path = "/v1/resources/" + quote(resource_id, safe="")
+    with server_response(url, path, token, ca_file=ca_file, require_tls=True, method="DELETE"):
+        return
 
 
 def read_thumbnail(url, token, resource_id, *, ca_file=None):

@@ -24,7 +24,7 @@ from click.testing import CliRunner
 from mediaman import audit, credentials
 from mediaman.api import create_app
 from mediaman.cli import _commands
-from mediaman.client import download_resource, read_catalog
+from mediaman.client import delete_resource, download_resource, read_catalog
 from mediaman.store import Store
 
 _TEST_URL = os.getenv("MEDIAMAN_TEST_DATABASE_URL")
@@ -956,6 +956,7 @@ def test_keyring_transfers(tmp_path, monkeypatch):
             """Expose the HTTP response body and its length."""
             stream = BytesIO(self.response.data)
             stream.status = self.response.status_code
+            stream.reason = self.response.status
             stream.length = self.response.content_length
             return stream
 
@@ -1007,6 +1008,41 @@ def test_keyring_transfers(tmp_path, monkeypatch):
     denied = runner.invoke(_commands, ["--data-dir", str(local), "list-files", "private", *options])
     assert denied.exit_code != 0 and "inaccessible" in denied.output
     assert not local.exists()
+    with pytest.raises(click.ClickException, match="403"):
+        delete_resource("http://127.0.0.1:8000", token, receipt["id"])
+    store.allow("library", "writers", manage=True)
+    delete_resource("http://127.0.0.1:8000", token, receipt["id"])
+    assert store.visible("library", token) == []
+
+
+def test_api_delete(tmp_path, backend):
+    """Require current management rights and record exactly one successful API deletion."""
+    store = Store(tmp_path)
+    store.create("library", public=True)
+    store.create_user("editor")
+    store.create_profile("staff")
+    store.assign("editor", "staff")
+    store.allow("library", "staff", manage=True)
+    token = store.issue_token("editor")
+    resource = store.import_media("library", "notes.txt", BytesIO(b"notes"), "editor")
+    client = create_app(store, admin_key="admin-key").test_client()
+    path = f"/v1/resources/{resource}"
+    for headers in ({}, _bearer("admin-key"), _bearer("invalid")):
+        assert client.delete(path, headers=headers).status_code == 401
+    headers = _bearer(token)
+    assert client.get("/v1/catalog", headers=headers).json["containers"]["library"]["manage"]
+    store.allow("library", "staff", upload=True)
+    assert client.delete(path, headers=headers).status_code == 403
+    assert client.get(path, headers=headers).data == b"notes"
+    store.allow("library", "staff", manage=True)
+    result = client.delete(path, headers=headers)
+    assert result.status_code == 204 and not result.data
+    assert client.delete(path, headers=headers).status_code == 404
+    assert client.get(path, headers=headers).status_code == 404
+    history = store.transactions(resource_id=resource)
+    deleted = [event for event in history if event["action"] == "delete" and "status" not in event["details"]]
+    assert len(deleted) == 1
+    assert (deleted[0]["actor"], deleted[0]["channel"]) == ("editor", "api")
 
 
 def test_directory_access(tmp_path, backend):

@@ -1,499 +1,515 @@
-"""Explore a remote MediaMan catalog in a Tk desktop window."""
+"""Browse a remote MediaMan library and open read-only local copies with PySide6."""
 
-import tkinter as tk
 import sys
-import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from html import escape
 from pathlib import Path
-from queue import Empty, SimpleQueue
-from tkinter import filedialog, messagebox, ttk
+from tempfile import TemporaryDirectory
 
 import click
+from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+    QPushButton, QSplitter, QStackedWidget, QStyle, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
+)
 
 from . import credentials
-from .client import AccessDenied, download_resource, library_changed, read_catalog, server_origin
-from .metadata import MEDIA_TYPES, kind, properties_label, size_label
+from .client import (
+    AccessDenied, delete_resource, download_resource, library_changed, read_catalog,
+    read_thumbnail, server_origin,
+)
+from .metadata import kind, properties_label, size_label
+from .qt import watch_future
 
-_INK = "#182439"
-_BLUE = "#2059dc"
-_MUTED = "#53657c"
-_BG = "#f4f7fb"
-_LINE = "#dbe3ef"
-_WHITE = "#ffffff"
-
-
-def _icon(name, scale=1):
-    """Draw a small folder or file icon using Tk's built-in image format."""
-    colors = {
-        "container": "#2059dc", "folder": "#e7a12c", "video": "#6052cb",
-        "audio": "#9756c2", "image": "#18866b", "document": "#397ebc", "file": "#65758b",
-    }
-    image = tk.PhotoImage(width=24, height=24)
-    color = colors[name]
-    if name in ("container", "folder"):
-        image.put(color, to=(1, 4, 11, 20))
-        image.put(color, to=(1, 7, 23, 20))
-        image.put("#ffffff", to=(2, 9, 22, 10))
-        if name == "container":
-            image.put("#ffffff", to=(9, 13, 15, 15))
-    else:
-        image.put(color, to=(4, 2, 20, 22))
-        for y in (7, 11, 15):
-            image.put(_WHITE, to=(7, y, 17, y + 1))
-    return image.zoom(scale) if scale > 1 else image
+_PREVIEW_SIZE = QSize(160, 108)
+_PREVIEW_WORKERS = 3
 
 
-def _label(parent, text, *, color=_INK, size=11, bold=False, **options):
-    return tk.Label(parent, text=text, bg=parent["bg"], fg=color, anchor="w",
-                    font=("TkDefaultFont", size, "bold" if bold else "normal"), **options)
+def _tooltip(resource):
+    """Escape catalog text before presenting it as a rich Qt tooltip."""
+    fields = [
+        ("Type", resource["media_type"]), ("Size", size_label(resource["size"])),
+        ("Modified", resource["last_modified"]), ("Creator", resource["creator"]),
+        ("Description", resource["description"]), ("ID", resource["id"]),
+    ]
+    lines = [f"<b>{escape(resource['path'])}</b>"]
+    if properties := properties_label(resource):
+        lines.append(escape(properties))
+    lines.extend(f"<b>{label}</b> {escape(str(value))}" for label, value in fields if value)
+    return "<qt>" + "<br>".join(lines) + "</qt>"
 
 
-def _button(parent, text, command, *, primary=False):
-    return tk.Button(
-        parent, text=text, command=command, cursor="hand2", relief="flat",
-        bg=_BLUE if primary else _WHITE, fg=_WHITE if primary else _INK,
-        activebackground="#1547b8" if primary else "#e7efff",
-        activeforeground=_WHITE if primary else _BLUE, padx=14, pady=7,
-        highlightthickness=1, highlightbackground=_BLUE if primary else _LINE,
-        highlightcolor=_BLUE, font=("TkDefaultFont", 10, "bold"),
-    )
+def _filename(resource):
+    """Keep a server-supplied filename inside the chosen local directory."""
+    name = resource["filename"]
+    if not name or name in (".", "..") or "/" in name or "\\" in name or not name.isprintable():
+        raise ValueError("Invalid filename in the catalog.")
+    return name
 
 
-class Browser:
-    """Display a token-scoped catalog and keep network operations off the Tk thread."""
+def _view_copy(download, resource):
+    """Finish the download and remove write permission before handing it to a viewer."""
+    directory = TemporaryDirectory(prefix="mediaman-", dir="/tmp")
+    try:
+        path = Path(directory.name) / _filename(resource)
+        download(resource["id"], path)
+        path.chmod(0o400)
+        return directory, path
+    except Exception:
+        directory.cleanup()
+        raise
 
-    def __init__(self, root, url, ca_file, token):
-        self.root = root
+
+class Browser(QDialog):
+    """Display the current user's library while transfers and live updates run in workers."""
+
+    def __init__(self, url, ca_file, token):
+        """Build the sign-in page, folder tree and thumbnail grid."""
+        super().__init__()
         self.ca_file = ca_file
-        self.url = tk.StringVar(value=url)
-        self.token = tk.StringVar(value=token)
         self.session_token = ""
-        self.remember = tk.BooleanVar(value=False)
-        self.status = tk.StringVar()
+        self.origin = ""
+        self.settings = QSettings("MediaMan", "Browser")
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.updates = ThreadPoolExecutor(max_workers=1)
-        self.root.title("MediaMan")
-        self.root.geometry("1050x690")
-        self.root.minsize(720, 540)
-        self.columns = 0
-        self.root.configure(bg=_BG)
-        self.icons = {name: _icon(name, 2) for name in (*MEDIA_TYPES, "container", "folder")}
-        self.tree_icons = {name: _icon(name) for name in ("container", "folder")}
-        self._sign_in()
+        self.thumbnails = ThreadPoolExecutor(max_workers=_PREVIEW_WORKERS)
+        self.copies = []
+        self.pending = {}
+        self.revision = None
+        self.refresh_request = None
+        self.transfer = None
+        self.containers = {}
+        self.nodes = {}
+        self.resources = {}
+        self.setWindowTitle("MediaMan")
+        self.resize(1080, 720)
+        self.setMinimumSize(700, 460)
+        layout = QVBoxLayout(self)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages)
+        self._login(url, token)
+        self._library()
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.poll = QTimer(self)
+        self.poll.setInterval(500)
+        self.poll.timeout.connect(self._watch_library)
+        self.finished.connect(self._close)
 
-    def _sign_in(self):
-        self.page = tk.Frame(self.root, bg=_BG)
-        self.page.pack(fill="both", expand=True)
-        panel = tk.Frame(self.page, bg=_WHITE, padx=38, pady=24, highlightthickness=1,
-                         highlightbackground=_LINE)
-        panel.place(relx=.5, rely=.5, anchor="center", width=460)
-        _label(panel, "MediaMan", color=_BLUE, bold=True, size=15).pack(fill="x")
-        _label(panel, "Connect to your library", bold=True, size=19).pack(fill="x", pady=(12, 18))
-        self.fields = []
-        for title, variable in (("Server", self.url), ("Access token", self.token)):
-            _label(panel, title, bold=True, size=10).pack(fill="x")
-            field = tk.Entry(panel, textvariable=variable, relief="flat", bg=_BG, fg=_INK,
-                             highlightthickness=1, highlightbackground=_LINE, highlightcolor=_BLUE,
-                             font=("TkDefaultFont", 11), show="•" if variable is self.token else "")
-            field.pack(fill="x", ipady=9, pady=(5, 12))
-            field.bind("<Return>", lambda event: self.connect.invoke())
-            self.fields.append(field)
-        field.focus_set()
+    def _login(self, url, token):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setFormAlignment(Qt.AlignCenter)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.server = QLineEdit(url)
+        self.server.setMinimumWidth(360)
+        self.password = QLineEdit(token)
+        self.password.setEchoMode(QLineEdit.Password)
+        self.remember = QCheckBox("Save in GNOME Keyring")
+        form.addRow("Server", self.server)
+        form.addRow("Access token", self.password)
         if sys.platform == "linux":
-            save = tk.Checkbutton(panel, text="Save in GNOME Keyring", variable=self.remember,
-                                  bg=_WHITE, fg=_INK, activebackground=_WHITE, anchor="w",
-                                  cursor="hand2", font=("TkDefaultFont", 10))
-            save.pack(fill="x")
-            self.fields.append(save)
-        self.connect = _button(panel, "Connect", self._load, primary=True)
-        self.connect.pack(fill="x", pady=(6, 0))
-        if sys.platform == "linux":
-            actions = tk.Frame(panel, bg=_WHITE)
-            actions.pack(fill="x", pady=(10, 0))
-            unlock = _button(actions, "Unlock & connect", self._unlock)
-            unlock.pack(side="left", fill="x", expand=True)
-            forget = _button(actions, "Forget token", self._forget)
-            forget.pack(side="right", padx=(10, 0))
-            self.fields.extend((unlock, forget))
-        _label(panel, "", textvariable=self.status, color=_MUTED, size=10,
-               wraplength=380, justify="left").pack(fill="x", pady=(12, 0))
+            form.addRow(self.remember)
+            unlock = QPushButton("Unlock & connect")
+            unlock.clicked.connect(partial(self._connect, True))
+            forget = QPushButton("Forget token")
+            forget.clicked.connect(self._forget)
+            form.addRow(unlock, forget)
+        connect = QPushButton("Connect")
+        connect.setDefault(True)
+        connect.clicked.connect(self._connect)
+        form.addRow(connect)
+        self.pages.addWidget(page)
 
-    def _run(self, task, complete, message, *, progress=None):
-        """Poll the worker from Tk so the worker never touches window objects."""
-        self.status.set(message)
-        page = self.page
-        controls = [self.connect, *self.fields]
-        if not self.fields:
-            controls.append(self.sign_out)
-        for control in controls:
-            control.config(state="disabled")
-        future = self.worker.submit(task)
-        if progress is not None:
-            bar = ttk.Progressbar(page, mode="indeterminate")
-            bar.pack(side="bottom", fill="x", padx=20)
-            bar.start()
+    def _library(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        bar = QHBoxLayout()
+        self.up = QPushButton("Up")
+        self.up.clicked.connect(self._up)
+        bar.addWidget(self.up)
+        self.heading = QLabel()
+        self.heading.setTextFormat(Qt.PlainText)
+        self.heading.setWordWrap(True)
+        bar.addWidget(self.heading, 1)
+        self.identity = QLabel()
+        self.identity.setTextFormat(Qt.PlainText)
+        bar.addWidget(self.identity)
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self._refresh)
+        bar.addWidget(refresh)
+        logout = QPushButton("Sign out")
+        logout.clicked.connect(self._logout)
+        bar.addWidget(logout)
+        layout.addLayout(bar)
 
-        def poll():
-            if page is not self.page:
-                return
-            if progress is not None:
-                total = None
-                try:
-                    while True:
-                        done, total = progress.get_nowait()
-                except Empty:
-                    pass
-                if total:
-                    bar.stop()
-                    bar.config(mode="determinate", maximum=total, value=done)
-            if not future.done():
-                self.root.after(50, poll)
-                return
-            if progress is not None:
-                bar.destroy()
-            for control in controls:
-                control.config(state="normal")
-            try:
-                result = future.result()
-            except click.ClickException as error:
-                message = error.format_message()
-                if "HTTP 401" in message:
-                    message = "Access denied (401). Check your token or sign out and reconnect."
-                self.status.set(message)
-            except (ValueError, TypeError, KeyError, AttributeError):
-                self.status.set("The server returned an invalid catalog. Check the server address.")
-            else:
-                self.status.set("")
-                complete(result)
+        panes = QSplitter()
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabel("Containers and folders")
+        self.tree.currentItemChanged.connect(self._browse)
+        panes.addWidget(self.tree)
+        self.tiles = QListWidget()
+        self.tiles.setViewMode(QListView.IconMode)
+        self.tiles.setMovement(QListView.Static)
+        self.tiles.setResizeMode(QListView.Adjust)
+        self.tiles.setIconSize(_PREVIEW_SIZE)
+        self.tiles.setGridSize(QSize(188, 154))
+        self.tiles.setTextElideMode(Qt.ElideMiddle)
+        self.tiles.setUniformItemSizes(True)
+        self.tiles.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.tiles.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tiles.customContextMenuRequested.connect(self._menu)
+        self.tiles.itemDoubleClicked.connect(self._open)
+        self.tiles.verticalScrollBar().valueChanged.connect(self._load_thumbnails)
+        self.tiles.viewport().installEventFilter(self)
+        panes.addWidget(self.tiles)
+        panes.setSizes([230, 830])
+        panes.setStretchFactor(1, 1)
+        layout.addWidget(panes)
+        self.pages.addWidget(page)
+        for key in ("Backspace", "Alt+Up"):
+            QShortcut(QKeySequence(key), page, self._up)
+        for key in ("Return", "Enter"):
+            QShortcut(QKeySequence(key), self.tiles, lambda: self._open(self.tiles.currentItem()),
+                      context=Qt.WidgetShortcut)
 
-        self.root.after(50, poll)
+    def eventFilter(self, watched, event):
+        """Request thumbnails for newly exposed rows after the icon grid reflows."""
+        if watched is self.tiles.viewport() and event.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._load_thumbnails)
+        return super().eventFilter(watched, event)
 
-    def _unlock(self):
-        url = self.url.get().strip()
+    def _connect(self, unlock=False):
+        url = self.server.text().strip()
+        entered = self.password.text().strip()
+        save = self.remember.isChecked() and not unlock
+        if not unlock and not entered:
+            self.status.setText("Enter your user token.")
+            return
 
         def connect():
-            token = credentials.read_token(url)
-            return self._catalog(url, token), token
+            origin = server_origin(url, require_tls=True)
+            token = credentials.read_token(origin) if unlock else entered
+            catalog = read_catalog(origin, token, ca_file=self.ca_file, require_tls=True, include_revision=True)
+            if save:
+                credentials.store_token(origin, token)
+            return origin, token, catalog
 
-        self._run(connect, self._signed_in, "Unlocking the MediaMan keyring…")
+        def connected(result):
+            self.origin, self.session_token, catalog = result
+            self.password.clear()
+            self.remember.setChecked(False)
+            self.identity.setText(catalog["username"] or "Application token")
+            self.pages.setCurrentIndex(1)
+            self._show_catalog(catalog)
+            self.poll.start()
+
+        self._sign_in_task(connect, connected, "Connecting…")
 
     def _forget(self):
         try:
-            url = server_origin(self.url.get().strip(), require_tls=True)
+            url = server_origin(self.server.text().strip(), require_tls=True)
         except click.ClickException as error:
-            self.status.set(error.format_message())
+            self.status.setText(error.format_message())
             return
-        if messagebox.askyesno("Forget token", f"Remove the saved token for {url}?",
-                               parent=self.root, default="no"):
-            self._run(lambda: credentials.forget_token(url),
-                      lambda result: self.status.set("No saved token for this server."),
-                      "Removing the saved token…")
+        if QMessageBox.question(self, "Forget token", f"Remove the saved token for {url}?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self._sign_in_task(partial(credentials.forget_token, url),
+                               lambda _: self.status.setText("Saved token removed."), "Removing token…")
 
-    def _catalog(self, url, token):
-        return read_catalog(url, token, ca_file=self.ca_file, require_tls=True, include_revision=True)
+    def _sign_in_task(self, task, complete, message):
+        self.pages.setEnabled(False)
+        self.status.setText(message)
 
-    def _load(self):
-        url = self.url.get().strip()
-        if not self.fields:
-            self._run(lambda: self._catalog(url, self.session_token), self._show_library, "Refreshing…")
-            return
-        token = self.token.get().strip()
+        def done(result):
+            self.pages.setEnabled(True)
+            self.status.clear()
+            complete(result)
+
+        def failed(error):
+            self.pages.setEnabled(True)
+            self.status.setText(str(error))
+
+        watch_future(self, self.worker.submit(task), done, failed)
+
+    def _watch_library(self):
+        """Long-poll on a separate worker so browsing and downloads stay responsive."""
+        if self.revision and self.refresh_request is None:
+            self._refresh(wait=True)
+
+    def _refresh(self, wait=False):
+        # An explicit refresh supersedes an outstanding long poll.
+        origin, token, revision = self.origin, self.session_token, self.revision
         if not token:
-            self.status.set("Enter your user token.")
             return
-        save = self.remember.get()
 
-        def connect():
-            catalog = self._catalog(url, token)
-            if save:
-                credentials.store_token(url, token)
-            return catalog, token
+        def read():
+            if wait and not library_changed(origin, token, revision, ca_file=self.ca_file):
+                return None
+            return read_catalog(origin, token, ca_file=self.ca_file, require_tls=True, include_revision=True)
 
-        self._run(connect, self._signed_in, "Connecting…" if not save else "Connecting and saving token…")
+        future = (self.updates if wait else self.worker).submit(read)
+        self.refresh_request = future
 
-    def _signed_in(self, result):
-        catalog, self.session_token = result
-        self.token.set("")
-        self.remember.set(False)
-        self._show_library(catalog)
+        def done(catalog):
+            if self.refresh_request is future:
+                self.refresh_request = None
+                if catalog:
+                    self._show_catalog(catalog)
 
-    def _show_library(self, catalog):
-        location = ""
-        if not self.fields and self.tree.selection():
-            location = self.paths[self.tree.selection()[0]]
-        self.fields.clear()
-        self.page.destroy()
-        self.page = tk.Frame(self.root, bg=_BG)
-        self.page.pack(fill="both", expand=True)
-        bar = tk.Frame(self.page, bg=_WHITE, padx=22, pady=14)
-        bar.pack(fill="x")
-        _label(bar, "MediaMan", color=_BLUE, bold=True, size=16).pack(side="left")
-        self.sign_out = _button(bar, "Sign out", self._logout)
-        self.sign_out.pack(side="right")
-        self.connect = _button(bar, "Refresh", self._load)
-        self.connect.pack(side="right", padx=12)
-        _label(bar, catalog["username"] or "Application token", bold=True).pack(side="right", padx=8)
-        _label(self.page, "", textvariable=self.status, color=_MUTED, size=10,
-               wraplength=650, justify="left").pack(side="bottom", fill="x", padx=20, pady=8)
-
-        sidebar = tk.Frame(self.page, bg=_WHITE, padx=12, pady=20, width=245)
-        sidebar.pack(side="left", fill="y", pady=(1, 0))
-        sidebar.pack_propagate(False)
-        _label(sidebar, "Containers", bold=True, size=12).pack(fill="x", padx=8, pady=(0, 12))
-        style = ttk.Style()
-        style.configure("Library.Treeview", rowheight=34, background=_WHITE, foreground=_INK,
-                        fieldbackground=_WHITE, borderwidth=0)
-        style.map("Library.Treeview", background=[("selected", "#e7efff")],
-                  foreground=[("selected", _BLUE)])
-        self.tree = ttk.Treeview(sidebar, show="tree", selectmode="browse", style="Library.Treeview")
-        self.tree.column("#0", width=210, minwidth=0)
-        scroll = ttk.Scrollbar(sidebar, command=self.tree.yview)
-        scroll.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(fill="both", expand=True)
-
-        main = tk.Frame(self.page, bg=_BG, padx=22, pady=20)
-        main.pack(fill="both", expand=True)
-        self.heading = _label(main, "", size=19, bold=True, justify="left")
-        self.heading.pack(fill="x")
-        self.up = _button(main, "↑  Up", self._up)
-        self.up.pack(anchor="w", pady=10)
-        self.canvas = tk.Canvas(main, bg=_BG, highlightthickness=0)
-        scroll = ttk.Scrollbar(main, command=self.canvas.yview)
-        scroll.pack(side="right", fill="y")
-        self.canvas.configure(yscrollcommand=scroll.set)
-        self.canvas.pack(fill="both", expand=True)
-        self.tiles = tk.Frame(self.canvas, bg=_BG)
-        self.canvas.create_window(0, 0, window=self.tiles, anchor="nw")
-        self.tiles.bind("<Configure>", lambda event: self.canvas.configure(
-            scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", self._layout)
-        self.tree.bind("<<TreeviewSelect>>", self._browse)
-        self.root.bind("<BackSpace>", self._up)
-        self.root.bind("<Alt-Up>", self._up)
-        self.root.bind("<Button-4>", lambda event: self._scroll(event, -2))
-        self.root.bind("<Button-5>", lambda event: self._scroll(event, 2))
-        self.root.bind("<MouseWheel>", lambda event: self._scroll(event, -1 if event.delta > 0 else 1))
-        self.paths = {}
-        self._populate(catalog["containers"], location)
-        if catalog.get("revision"):
-            self._watch_library(catalog["revision"])
-
-    def _watch_library(self, revision):
-        """Refresh the current library in the background until the reader signs out."""
-        page = self.page
-        url = self.url.get().strip()
-        token = self.session_token
-
-        def fetch_update():
-            if library_changed(url, token, revision, ca_file=self.ca_file):
-                return self._catalog(url, token)
-
-        def check():
-            if page is not self.page:
-                return
-            started = time.monotonic()
-            future = self.updates.submit(fetch_update)
-
-            def poll():
-                nonlocal revision
-                if page is not self.page:
-                    return
-                if not future.done():
-                    self.root.after(50, poll)
-                    return
-                try:
-                    catalog = future.result()
-                    if catalog:
-                        if self.containers != catalog["containers"]:
-                            selected = self.tree.selection()
-                            location = self.paths[selected[0]] if selected else ""
-                            self._populate(catalog["containers"], location)
-                        revision = catalog["revision"]
-                        self.root.after(0, check)
-                        return
-                except AccessDenied as error:
+        def failed(error):
+            if self.refresh_request is future:
+                self.refresh_request = None
+                if isinstance(error, AccessDenied):
                     self._logout()
-                    self.status.set(error.format_message())
-                    return
-                except (click.ClickException, ValueError, KeyError, TypeError):
-                    # Retry a failed connection without clearing the current view.
-                    self.root.after(1000, check)
-                    return
-                # A busy server may return immediately instead of holding the request.
-                delay = max(0, 250 - int((time.monotonic() - started) * 1000))
-                self.root.after(delay, check)
+                if not wait or isinstance(error, AccessDenied):
+                    self.status.setText(str(error))
 
-            self.root.after(50, poll)
+        watch_future(self, future, done, failed)
 
-        check()
-
-    def _populate(self, containers, location):
-        """Rebuild the tree in place and restore the reader's current folder when possible."""
-        expanded = {path for node, path in self.paths.items() if self.tree.item(node, "open")}
-        position = self.canvas.yview()[0]
-        self.tree.delete(*self.tree.get_children())
+    def _show_catalog(self, catalog):
+        """Restore the current folder, expanded branches and scroll position on refresh."""
+        self.revision = catalog.get("revision")
+        containers = catalog["containers"]
+        if self.nodes and containers == self.containers:
+            return
+        current = self.tree.currentItem()
+        location = current.data(0, Qt.UserRole) if current else ""
+        expanded = {path for path, node in self.nodes.items() if node.isExpanded()}
+        scroll = self.tiles.verticalScrollBar().value()
+        self.tree.clear()
         self.containers = containers
-        self.files = defaultdict(list)
-        self.paths = {"library": ""}
-        self.tree.insert("", "end", iid="library", text="All containers", open=True)
+        self.resources = defaultdict(list)
+        root = QTreeWidgetItem(self.tree, ["All containers"])
+        self.nodes = {"": root}
         for name, info in sorted(containers.items()):
-            node = self.tree.insert("library", "end", text=name, image=self.tree_icons["container"])
-            self.paths[node] = name
-            folders = {"": node}
-            for path in sorted(info["folders"]):
+            self.nodes[name] = QTreeWidgetItem(root, [name])
+            for folder in sorted(info["folders"]):
+                path = f"{name}/{folder}"
                 parent, _, label = path.rpartition("/")
-                child = self.tree.insert(folders[parent], "end", text=label, image=self.tree_icons["folder"])
-                self.paths[child] = name + "/" + path
-                folders[path] = child
-            for item in info["resources"]:
-                self.files[folders[item["folder"]]].append(item)
-        for node, path in self.paths.items():
-            if path in expanded:
-                self.tree.item(node, open=True)
-        selected = next((node for node, path in self.paths.items() if path == location), "library")
-        self._select(selected)
-        if self.paths[selected] == location and position:
-            self.canvas.after_idle(self.canvas.yview_moveto, position)
+                self.nodes[path] = QTreeWidgetItem(self.nodes[parent], [label])
+            for resource in info["resources"]:
+                self.resources[resource["path"].rpartition("/")[0]].append(resource)
+        for path, node in self.nodes.items():
+            node.setData(0, Qt.UserRole, path)
+            node.setExpanded(not path or path in expanded)
+            if path:
+                node.setToolTip(0, self._folder_tip(path))
+        self.tree.setCurrentItem(self.nodes.get(location, root))
+        if location in self.nodes:
+            self.tiles.doItemsLayout()
+            self.tiles.verticalScrollBar().setValue(scroll)
 
-    def _select(self, node):
-        self.tree.selection_set(node)
-        self.tree.focus(node)
-        self.tree.see(node)
+    def _folder_tip(self, path):
+        folders = self.nodes[path].childCount()
+        files = len(self.resources[path])
+        return (f"<qt><b>{escape(path)}</b><br>{folders} folder{'s' if folders != 1 else ''}"
+                f" · {files} file{'s' if files != 1 else ''}</qt>")
 
-    def _scroll(self, event, steps):
-        if event.widget is self.canvas or event.widget.master is self.tiles:
-            self.canvas.yview_scroll(steps, "units")
+    def _up(self):
+        node = self.tree.currentItem()
+        if node and node.parent():
+            self.tree.setCurrentItem(node.parent())
 
-    def _up(self, event=None):
-        selected = self.tree.selection()
-        if selected and (parent := self.tree.parent(selected[0])):
-            self._select(parent)
-
-    def _browse(self, event):
-        selected = self.tree.selection()
-        if not selected:
+    def _browse(self, node, previous):
+        self._clear_tiles()
+        if not node:
             return
-        node = selected[0]
-        self.heading.config(text=self.paths[node] or "All containers",
-                            wraplength=max(300, self.canvas.winfo_width()))
-        self.up.config(state="disabled" if node == "library" else "normal")
-        for tile in self.tiles.winfo_children():
-            tile.destroy()
-        for child in self.tree.get_children(node):
-            label = self.tree.item(child, "text")
-            if node == "library":
-                info = self.containers[label]
-                visibility = "Public" if info["public"] else "Private"
-                count = len(info["resources"])
-                subtitle = f"{visibility}  ·  {count} file{'s' if count != 1 else ''}"
-                icon = "container"
-            else:
-                subtitle = "Folder"
-                icon = "folder"
-            self._tile(label, subtitle, icon, lambda child=child: self._select(child))
-        for item in self.files[node]:
-            category = kind(item["media_type"])
-            subtitle = f"{MEDIA_TYPES[category]}  ·  {size_label(item['size'])}"
-            self._tile(item["filename"], subtitle, category, lambda item=item: self._detail(item))
-        if not self.tiles.winfo_children():
-            text = "No accessible containers" if node == "library" else "This container is empty"
-            _label(self.tiles, text, color=_MUTED).pack(pady=24)
-        self._layout()
-        self.canvas.yview_moveto(0)
+        path = node.data(0, Qt.UserRole)
+        self.heading.setText(path or "All containers")
+        self.up.setEnabled(bool(path))
+        self.tree.scrollToItem(node)
+        for index in range(node.childCount()):
+            child = node.child(index)
+            folder = child.data(0, Qt.UserRole)
+            icon = QStyle.SP_DirIcon if path else QStyle.SP_DriveNetIcon
+            tile = QListWidgetItem(self.style().standardIcon(icon), child.text(0))
+            tile.setData(Qt.UserRole, folder)
+            tile.setToolTip(self._folder_tip(folder))
+            self.tiles.addItem(tile)
+        for resource in self.resources[path]:
+            category = kind(resource["media_type"])
+            icon = QIcon.fromTheme(f"{category}-x-generic", self.style().standardIcon(QStyle.SP_FileIcon))
+            tile = QListWidgetItem(icon, resource["filename"])
+            tile.setData(Qt.UserRole, resource)
+            tile.setToolTip(_tooltip(resource))
+            self.tiles.addItem(tile)
+        if not self.transfer:
+            self.status.setText("" if self.tiles.count() else
+                                "This container is empty." if path else "No accessible containers.")
+        self.tiles.scrollToTop()
+        QTimer.singleShot(0, self._load_thumbnails)
 
-    def _tile(self, name, subtitle, icon, command):
-        tile = _button(self.tiles, name + "\n" + subtitle, command)
-        tile.configure(image=self.icons[icon], compound="top", wraplength=166, justify="center",
-                       pady=18, padx=8, font=("TkDefaultFont", 10), activebackground="#e7efff")
-        tile.bind("<FocusIn>", lambda event: self._reveal(tile))
+    def _clear_tiles(self):
+        for future in self.pending:
+            future.cancel()
+        self.pending.clear()
+        self.tiles.clear()
 
-    def _reveal(self, tile):
-        height = self.tiles.winfo_height()
-        top = tile.winfo_y()
-        bottom = top + tile.winfo_height()
-        if top < self.canvas.canvasy(0):
-            self.canvas.yview_moveto(top / height)
-        elif bottom > self.canvas.canvasy(self.canvas.winfo_height()):
-            self.canvas.yview_moveto((bottom - self.canvas.winfo_height()) / height)
-
-    def _layout(self, event=None):
-        width = self.canvas.winfo_width()
-        columns = max(1, width // 192)
-        for column in range(self.columns):
-            self.tiles.grid_columnconfigure(column, minsize=0)
-        self.columns = columns
-        for column in range(columns):
-            self.tiles.grid_columnconfigure(column, minsize=width // columns)
-        for index, tile in enumerate(self.tiles.winfo_children()):
-            if isinstance(tile, tk.Button):
-                tile.grid(row=index // columns, column=index % columns, padx=5, pady=5,
-                          sticky="nsew")
-
-    def _detail(self, item):
-        window = tk.Toplevel(self.page, bg=_WHITE, padx=26, pady=24)
-        window.title("File details · MediaMan")
-        window.transient(self.root)
-        window.grab_set()
-        window.bind("<Escape>", lambda event: window.destroy())
-        _label(window, item["filename"], bold=True, size=16, wraplength=460,
-               justify="left").pack(fill="x", pady=(0, 16))
-        for title, value in (
-            ("Path", item["path"]), ("Type", item["media_type"]), ("Size", size_label(item["size"])),
-            ("Media properties", properties_label(item)),
-            ("Modified", item["last_modified"]), ("Creator", item["creator"]),
-            ("Description", item["description"]), ("ID", item["id"]),
-        ):
-            if value:
-                _label(window, title, bold=True, size=10).pack(fill="x")
-                _label(window, value, color=_MUTED, wraplength=460, justify="left",
-                       size=10).pack(fill="x", pady=(0, 10))
-        download = _button(window, "Download", lambda: self._download(window, item), primary=True)
-        download.pack(side="right")
-        if self.connect["state"] == "disabled":
-            download.config(state="disabled")
-        _button(window, "Close", window.destroy).pack(side="right", padx=8)
-
-    def _download(self, window, item):
-        filename = filedialog.asksaveasfilename(parent=window, initialfile=item["filename"],
-                                                confirmoverwrite=True)
-        if not filename:
+    def _load_thumbnails(self):
+        """Fetch visible images and video stills only, leaving icons for unavailable previews."""
+        if not self.session_token or len(self.pending) >= _PREVIEW_WORKERS:
             return
-        window.destroy()
-        url, token = self.url.get().strip(), self.session_token
-        target = Path(filename)
-        progress = SimpleQueue()
-        self._run(lambda: download_resource(url, token, item["id"], target, ca_file=self.ca_file,
-                                            progress=lambda done, total: progress.put((done, total))),
-                  lambda result: self.status.set(f"Saved {target}"), "Downloading…", progress=progress)
+        viewport = self.tiles.viewport().rect()
+        for index in range(self.tiles.count()):
+            tile = self.tiles.item(index)
+            if not self.tiles.visualItemRect(tile).intersects(viewport):
+                continue
+            resource = tile.data(Qt.UserRole)
+            if (isinstance(resource, str) or tile.data(Qt.UserRole + 1)
+                    or kind(resource["media_type"]) not in ("image", "video")):
+                continue
+            tile.setData(Qt.UserRole + 1, True)
+            future = self.thumbnails.submit(read_thumbnail, self.origin, self.session_token,
+                                            resource["id"], ca_file=self.ca_file)
+            self.pending[future] = tile
+            watch_future(self, future, partial(self._thumbnail, future),
+                         lambda error, request=future: self._thumbnail(request, None))
+            if len(self.pending) >= _PREVIEW_WORKERS:
+                break
+
+    def _thumbnail(self, future, data):
+        tile = self.pending.pop(future, None)
+        if tile is None:
+            return
+        pixmap = QPixmap()
+        if data and pixmap.loadFromData(data, "JPEG"):
+            tile.setIcon(QIcon(pixmap.scaled(_PREVIEW_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+        self._load_thumbnails()
+
+    def _open(self, tile):
+        if tile is None:
+            return
+        item = tile.data(Qt.UserRole)
+        if isinstance(item, str):
+            self.tree.setCurrentItem(self.nodes[item])
+        elif not self.transfer:
+            self._start_transfer(partial(_view_copy, self._download(), item), self._view, "Opening…")
+
+    def _view(self, result):
+        directory, path = result
+        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.copies.append(directory)
+            self.status.setText(f"Opened read-only copy of {path.name}")
+        else:
+            directory.cleanup()
+            self.status.setText(f"Could not open {path.name} with a desktop application.")
+
+    def _menu(self, position):
+        tile = self.tiles.itemAt(position)
+        if tile is None or self.transfer:
+            return
+        resource = tile.data(Qt.UserRole)
+        if isinstance(resource, str):
+            return
+        self.tiles.setCurrentItem(tile)
+        menu = QMenu(self)
+        download = menu.addAction("Download…")
+        delete = None
+        container = resource["path"].partition("/")[0]
+        if self.containers[container].get("manage"):
+            delete = menu.addAction("Delete…")
+        selected = menu.exec(self.tiles.viewport().mapToGlobal(position))
+        menu.deleteLater()
+        if selected is download:
+            self._save(resource)
+        elif selected is not None and selected is delete:
+            self._delete(resource)
+
+    def _download(self):
+        """Capture the current credentials before passing a transfer to a worker."""
+        return partial(download_resource, self.origin, self.session_token, ca_file=self.ca_file)
+
+    def _save(self, resource):
+        try:
+            name = _filename(resource)
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        directory = Path(self.settings.value("downloadDirectory", str(Path.home())))
+        if not directory.is_dir():
+            directory = Path.home()
+        destination, _ = QFileDialog.getSaveFileName(self, "Download file", str(directory / name))
+        if not destination:
+            return
+        target = Path(destination)
+
+        def saved(_):
+            self.settings.setValue("downloadDirectory", str(target.parent))
+            self.settings.sync()
+            self.status.setText(f"Saved {target}")
+
+        self._start_transfer(partial(self._download(), resource["id"], target), saved, "Downloading…")
+
+    def _delete(self, resource):
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("Delete file")
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText(f"Delete {resource['path']} from the server?")
+        prompt.setInformativeText(f"ID {resource['id']}")
+        prompt.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        prompt.setDefaultButton(QMessageBox.No)
+        if prompt.exec() != QMessageBox.Yes:
+            return
+
+        def deleted(_):
+            self.status.setText(f"Deleted {resource['filename']}")
+            self._refresh()
+
+        task = partial(delete_resource, self.origin, self.session_token, resource["id"], ca_file=self.ca_file)
+        self._start_transfer(task, deleted, "Deleting…")
+
+    def _start_transfer(self, task, complete, message):
+        self.status.setText(message)
+        future = self.worker.submit(task)
+        self.transfer = future
+
+        def done(result):
+            if self.transfer is future:
+                self.transfer = None
+                complete(result)
+
+        def failed(error):
+            if self.transfer is future:
+                self.transfer = None
+                if isinstance(error, AccessDenied):
+                    self._logout()
+                self.status.setText(str(error))
+
+        watch_future(self, future, done, failed)
 
     def _logout(self):
-        self.root.unbind("<BackSpace>")
-        self.root.unbind("<Alt-Up>")
-        self.root.unbind("<Button-4>")
-        self.root.unbind("<Button-5>")
-        self.root.unbind("<MouseWheel>")
-        self.token.set("")
+        self.poll.stop()
         self.session_token = ""
-        self.remember.set(False)
-        self.status.set("")
-        self.files.clear()
+        self.refresh_request = None
+        self.transfer = None
+        self.revision = None
+        self.tree.clear()
+        self.nodes.clear()
+        self.resources.clear()
         self.containers = {}
-        self.paths.clear()
-        self.page.destroy()
-        self._sign_in()
+        self._clear_tiles()
+        for directory in self.copies:
+            directory.cleanup()
+        self.copies.clear()
+        self.status.clear()
+        self.pages.setCurrentIndex(0)
+
+    def _close(self):
+        self._logout()
+        for pool in (self.worker, self.updates, self.thumbnails):
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def launch(url, ca_file, token):
-    """Start the desktop browser with an optional private CA and a prefilled token."""
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        raise click.ClickException(f"Could not open the desktop window: {error}") from error
-    browser = Browser(root, url, ca_file, token)
-    try:
-        root.mainloop()
-    finally:
-        browser.updates.shutdown(wait=False, cancel_futures=True)
-        browser.worker.shutdown(wait=False, cancel_futures=True)
+    """Open the desktop library with an optional private CA and prefilled user token."""
+    app = QApplication.instance() or QApplication([])
+    window = Browser(url, ca_file, token)
+    window.exec()
