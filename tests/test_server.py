@@ -20,7 +20,7 @@ import psycopg2
 import pytest
 from click.testing import CliRunner
 
-from mediaman import audit
+from mediaman import audit, credentials
 from mediaman.api import create_app
 from mediaman.cli import _commands
 from mediaman.client import download_resource, read_catalog
@@ -113,7 +113,8 @@ def test_video_poster(tmp_path, backend, monkeypatch):
     poster = f"/media/{resource_id}/poster"
     reader = create_app(store).test_client()
     assert reader.get(poster).status_code == 401
-    _web_login(reader, store.issue_token("bob"))
+    token = store.issue_token("bob")
+    _web_login(reader, token)
     assert reader.get(poster).status_code == 404
     store.allow("library", "reviewers")
     assert f'loading="lazy" src="{poster}"'.encode() in reader.get("/").data
@@ -131,6 +132,8 @@ def test_video_poster(tmp_path, backend, monkeypatch):
     with monkeypatch.context() as cache_check:
         cache_check.setattr(store, "stream", pytest.fail)
         assert reader.get(poster).data == response.data
+        assert reader.get(f"/v1/resources/{resource_id}/thumbnail",
+                              headers=_bearer(token)).data == response.data
     store.deny("library", "reviewers")
     assert reader.get(poster).status_code == 404
     store.delete_resource(resource_id)
@@ -140,6 +143,37 @@ def test_video_poster(tmp_path, backend, monkeypatch):
     invalid = store.import_media("library", "broken.mp4", BytesIO(b"invalid"), "bob")
     assert reader.get(f"/media/{invalid}/poster").status_code == 404
     assert reader.get(f"/media/{invalid}").data == b"invalid"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="Requires FFmpeg")
+def test_image_thumbnail(tmp_path, backend, monkeypatch):
+    """Check that the API scales, caches and reauthorizes image previews."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_user("alice")
+    store.create_profile("reviewers")
+    store.assign("alice", "reviewers")
+    token = store.issue_token("alice")
+    image = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=960x480",
+        "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1",
+    ])
+    resource = store.import_media("library", "scene.png", BytesIO(image), "alice")
+    path = f"/v1/resources/{resource}/thumbnail"
+    client = create_app(store).test_client()
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=_bearer(token)).status_code == 404
+    store.allow("library", "reviewers")
+    preview = client.get(path, headers=_bearer(token))
+    assert preview.mimetype == "image/jpeg"
+    assert preview.cache_control.no_store
+    assert subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", "pipe:0",
+    ], input=preview.data).strip() == b"480,240"
+    monkeypatch.setattr(store, "stream", pytest.fail)
+    assert client.get(path, headers=_bearer(token)).data == preview.data
+    store.deny("library", "reviewers")
+    assert client.get(path, headers=_bearer(token)).status_code == 404
 
 
 def test_web_permissions(tmp_path, backend):
@@ -434,6 +468,36 @@ def test_user_uploads(tmp_path, backend):
     assert user.post("/resources", data=upload_data()).status_code == 401
 
 
+def test_concurrent_upload_names(tmp_path, backend):
+    """Allocate names across users and preserve independent folder namespaces."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_profile("writers")
+    store.allow("library", "writers", upload=True)
+    for user in ("alice", "bob"):
+        store.create_user(user)
+        store.assign(user, "writers")
+    tokens = [store.issue_token(user) for user in ("alice", "bob")]
+    app = create_app(store, admin_key="test-admin")
+
+    def upload(token, folder="scenes"):
+        """Send a file using an independent request and database connection."""
+        response = app.test_client().post(
+            "/v1/containers/library/resources", headers=_bearer(token),
+            data={"folder": folder, "file": (BytesIO(b"clip"), "scene.mp4")},
+        )
+        assert response.status_code == 201
+        return response.json
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        receipts = list(pool.map(upload, tokens * 2))
+    assert {item["filename"] for item in receipts} == {
+        "scene.mp4", "scene (2).mp4", "scene (3).mp4", "scene (4).mp4",
+    }
+    assert len({item["id"] for item in receipts}) == 4
+    assert upload(tokens[0], "other")["filename"] == "scene.mp4"
+
+
 def test_web_upload_and_delete(tmp_path, backend):
     """Verify upload attribution, safe text preview, download and transactional removal."""
     store = Store(tmp_path)
@@ -648,6 +712,62 @@ def test_desktop_client(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [output]
 
 
+def test_keyring_transfers(tmp_path, monkeypatch):
+    """Exercise the CLI, streamed multipart request and download against the Flask API."""
+    store = Store(tmp_path)
+    store.create("library")
+    store.create_user("alice")
+    store.create_profile("writers")
+    store.assign("alice", "writers")
+    store.allow("library", "writers", upload=True)
+    token = store.issue_token("alice")
+    client = create_app(store, admin_key="test-admin").test_client()
+    monkeypatch.setattr(credentials, "read_token", lambda url: token)
+    monkeypatch.setenv("MEDIAMAN_TOKEN", "ignored")
+
+    class Connection:
+        """Send the client's request through Flask without opening a socket."""
+
+        def __init__(self, host, port, timeout):
+            self.response = None
+
+        def request(self, method, path, body=None, headers=None):
+            """Verify streaming and content length before handing the body to Flask."""
+            data = b"".join(body) if body else b""
+            if body:
+                assert len(data) == int(headers["Content-Length"])
+            self.response = client.open(path, method=method, headers=headers, data=data or None)
+
+        def getresponse(self):
+            """Expose the HTTP response body and its length."""
+            stream = BytesIO(self.response.data)
+            stream.status = self.response.status_code
+            stream.length = self.response.content_length
+            return stream
+
+        def close(self):
+            """Release the in-memory response."""
+            self.response.close()
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    source = tmp_path / "scene.mp4"
+    source.write_bytes(b"video" * 100000)
+    runner = CliRunner()
+    upload = runner.invoke(_commands, ["upload", "--progress", "--folder", "new/scenes",
+                                       "--filename", "Scène.mp4", "library", str(source)])
+    assert upload.exit_code == 0, upload.exception
+    receipt = json.loads(upload.stdout)
+    assert receipt["filename"] == "Scène.mp4"
+    target = tmp_path / "copy.mp4"
+    download = runner.invoke(_commands, ["download", "--progress", receipt["id"], str(target)])
+    assert download.exit_code == 0, download.output
+    assert target.read_bytes() == source.read_bytes()
+    for result in (upload, download):
+        assert "progress 262144 500000" in result.stderr
+        assert "progress 500000 500000" in result.stderr
+        assert token not in result.output
+
+
 def test_transaction_cli(tmp_path, monkeypatch):
     """Send CLI history requests to the server without opening a local database."""
     store = Store(tmp_path)
@@ -667,7 +787,7 @@ def test_transaction_cli(tmp_path, monkeypatch):
             self.response = BytesIO(response.data)
             self.response.status = response.status_code
             self.response.reason = response.status.split(" ", 1)[1]
-            self.response.length = 0
+            self.response.length = response.content_length
             self.response.headers = Message()
             self.response.headers["Content-Type"] = response.content_type
 

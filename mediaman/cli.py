@@ -15,7 +15,11 @@ import psycopg2
 
 from .api import create_app
 from .audit import LOCAL
-from .client import localize_file_times, read_catalog, save_response, server_response
+from . import credentials
+from .client import (
+    download_resource, localize_file_times, read_catalog, save_response, server_response, upload_resource,
+)
+from .metadata import MEDIA_TYPES
 from .store import Store
 
 
@@ -47,7 +51,7 @@ def _name(ctx, param, value):
 @click.pass_context
 def _commands(ctx, data_dir: Path, backend: str):
     """Manage users, profiles, media containers and resource access."""
-    if ctx.invoked_subcommand not in {"browser", "catalog", "transactions"}:
+    if ctx.invoked_subcommand not in {"browser", "catalog", "transactions", "download", "upload"}:
         ctx.obj = Store(data_dir, backend)
 
 
@@ -55,6 +59,8 @@ _server_url = click.option(
     "--url", envvar="MEDIAMAN_URL", default="http://127.0.0.1:8000", show_default=True,
     help="MediaMan server origin (or set MEDIAMAN_URL).",
 )
+_ca_file = click.option("--ca-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+                        envvar="MEDIAMAN_CA_FILE", help="Trusted CA certificate for private HTTPS.")
 
 
 @_commands.command()
@@ -67,15 +73,62 @@ def catalog(url: str):
 
 @_commands.command()
 @_server_url
-@click.option("--ca-file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              help="Trusted server CA certificate for private HTTPS deployments.")
-def browser(url: str, ca_file: Path | None):
-    """Explore containers, folders and files in the desktop client."""
+@_ca_file
+@click.option("--pick", type=click.Choice(["input", "output"]), help="Return a JSON selection on stdout.")
+@click.option("--kind", type=click.Choice(list(MEDIA_TYPES)), help="Filter input files by media type.")
+@click.option("--extension", multiple=True, help="Allowed input suffix, such as .png. Repeat as needed.")
+@click.option("--limit", type=click.IntRange(min=1), default=1, help="Maximum number of input files.")
+@click.option("--filename", default="", help="Suggested output filename.")
+@click.option("--location", default="", help="Initial container and folder.")
+def browser(url, ca_file, pick, kind, extension, limit, filename, location):
+    """Explore the library or select files and destinations for another application."""
+    if pick:
+        try:
+            from .picker import choose
+        except ImportError as error:
+            raise click.ClickException("Install MediaMan with the picker extra to use PySide6.") from error
+        result = choose(url, ca_file, pick, kind, extension, limit, filename, location)
+        if result is not None:
+            click.echo(json.dumps(result))
+        return
     try:
         from .browser import launch
     except ImportError as error:
         raise click.ClickException("The desktop browser requires Python with Tkinter.") from error
     launch(url, ca_file, os.getenv("MEDIAMAN_TOKEN", ""))
+
+
+def _progress(done, total):
+    """Keep machine-readable transfer progress separate from the JSON result."""
+    click.echo(f"progress {done} {total or 0}", err=True)
+
+
+@_commands.command()
+@_server_url
+@_ca_file
+@click.option("--progress", is_flag=True, help="Report transferred bytes and total on stderr.")
+@click.argument("resource_id")
+@click.argument("output", type=click.Path(dir_okay=False, path_type=Path))
+def download(url, ca_file, progress, resource_id, output):
+    """Download a resource by ID using the saved MediaMan token."""
+    download_resource(url, credentials.read_token(url), resource_id, output, ca_file=ca_file,
+                      progress=_progress if progress else None)
+
+
+@_commands.command()
+@_server_url
+@_ca_file
+@click.option("--folder", default="")
+@click.option("--filename")
+@click.option("--progress", is_flag=True, help="Report transferred bytes and total on stderr.")
+@click.argument("container", callback=_name)
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def upload(url, ca_file, folder, filename, progress, container, source):
+    """Upload a file with the saved MediaMan token and print its JSON receipt."""
+    receipt = upload_resource(url, credentials.read_token(url), container, source,
+                              folder=folder, filename=filename, ca_file=ca_file,
+                              progress=_progress if progress else None)
+    click.echo(json.dumps(receipt))
 
 
 @_commands.command()

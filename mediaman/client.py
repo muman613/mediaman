@@ -1,9 +1,9 @@
-"""Read MediaMan catalogs and stream authenticated downloads over HTTP."""
+"""Read MediaMan catalogs and stream authenticated transfers over HTTP."""
 
 import http.client
 import json
-import shutil
 import ssl
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +43,7 @@ def server_origin(url, *, require_tls=False):
 
 @contextmanager
 def server_response(url, path, token, *, administrator=False, ca_file=None, require_tls=False,
-                    timeout=10):
+                    timeout=10, upload=None, progress=None):
     """Read a single server response without forwarding credentials on redirects."""
     origin = urlsplit(server_origin(url, require_tls=administrator or require_tls))
     headers = {}
@@ -56,15 +56,40 @@ def server_response(url, path, token, *, administrator=False, ca_file=None, requ
         if ca_file and origin.scheme == "https":
             options["context"] = ssl.create_default_context(cafile=ca_file)
         connection = connect(origin.hostname, origin.port, timeout=timeout, **options)
-        connection.request("GET", path, headers=headers)
+        if upload is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            source, folder, filename = upload
+            boundary = uuid.uuid4().hex
+            if not filename.isprintable() or any(char in filename for char in "/\\"):
+                raise ValueError("Choose a printable filename without a path.")
+            if "\r" in folder or "\n" in folder:
+                raise ValueError("Invalid folder.")
+            quoted = filename.replace('"', "%22")
+            prefix = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="folder"\r\n\r\n{folder}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{quoted}"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n'
+            ).encode()
+            suffix = f"\r\n--{boundary}--\r\n".encode()
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+            size = source.stat().st_size
+            headers["Content-Length"] = str(len(prefix) + size + len(suffix))
+            with source.open("rb") as stream:
+                def body():
+                    yield prefix
+                    yield from _chunks(stream, size, progress, "file upload")
+                    yield suffix
+
+                connection.request("POST", path, body(), headers)
         response = connection.getresponse()
         if response.status == 401:
             raise AccessDenied("MediaMan returned HTTP 401. Check your token and reconnect.")
-        if response.status != 200:
+        if response.status != (201 if upload else 200):
             raise click.ClickException(f"MediaMan returned HTTP {response.status} {response.reason}")
         yield response
     except (OSError, http.client.HTTPException, ValueError) as error:
-        raise click.ClickException(f"Could not read the MediaMan server: {error}") from error
+        raise click.ClickException(f"MediaMan transfer failed: {error}") from error
     finally:
         if connection is not None:
             connection.close()
@@ -97,22 +122,57 @@ def localize_file_times(files):
             item["last_modified"] = modified.astimezone().isoformat()
 
 
-def save_response(response, output, description):
+def _chunks(stream, total, progress, description):
+    """Report bytes after each chunk has been consumed by the destination."""
+    transferred = 0
+    if progress:
+        progress(0, total)
+    while chunk := stream.read(256 * 1024):
+        yield chunk
+        transferred += len(chunk)
+        if progress:
+            progress(transferred, total)
+    if total is not None and transferred != total:
+        raise click.ClickException(f"Incomplete {description}.")
+
+
+def save_response(response, output, description, *, progress=None):
     """Publish a private file only after the entire download has succeeded."""
     with NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
         path = Path(temporary.name)
         try:
-            shutil.copyfileobj(response, temporary)
-            if response.length:
-                raise click.ClickException(f"Incomplete {description}.")
+            for chunk in _chunks(response, response.length, progress, description):
+                temporary.write(chunk)
             temporary.close()
             path.replace(output)
         finally:
             path.unlink(missing_ok=True)
 
 
-def download_resource(url, token, resource_id, output, *, ca_file=None):
+def download_resource(url, token, resource_id, output, *, ca_file=None, progress=None):
     """Retrieve a file by stable ID, even when several files share a path."""
     path = "/v1/resources/" + quote(resource_id, safe="")
     with server_response(url, path, token, ca_file=ca_file, require_tls=True) as response:
-        save_response(response, output, "file download")
+        save_response(response, output, "file download", progress=progress)
+
+
+def read_thumbnail(url, token, resource_id, *, ca_file=None):
+    """Read only a bounded JPEG preview, using the same access checks as the original."""
+    path = "/v1/resources/" + quote(resource_id, safe="") + "/thumbnail"
+    with server_response(url, path, token, ca_file=ca_file, require_tls=True, timeout=60) as response:
+        data = response.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise click.ClickException("MediaMan preview is too large.")
+        return data
+
+
+def upload_resource(url, token, container, source, *, folder="", filename=None, ca_file=None, progress=None):
+    """Stream a file to a writable container and return the server-assigned name and ID."""
+    path = "/v1/containers/" + quote(container, safe="") + "/resources"
+    with server_response(url, path, token, ca_file=ca_file, require_tls=True, timeout=120,
+                         upload=(source, folder, filename or source.name), progress=progress) as response:
+        receipt = json.load(response)
+        if not isinstance(receipt, dict) or not all(
+                isinstance(receipt.get(key), str) and receipt[key] for key in ("id", "filename")):
+            raise click.ClickException("MediaMan returned an invalid upload receipt.")
+        return receipt

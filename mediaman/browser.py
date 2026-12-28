@@ -6,6 +6,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 
 import click
@@ -118,7 +119,7 @@ class Browser:
         _label(panel, "", textvariable=self.status, color=_MUTED, size=10,
                wraplength=380, justify="left").pack(fill="x", pady=(12, 0))
 
-    def _run(self, task, complete, message):
+    def _run(self, task, complete, message, *, progress=None):
         """Poll the worker from Tk so the worker never touches window objects."""
         self.status.set(message)
         page = self.page
@@ -128,13 +129,29 @@ class Browser:
         for control in controls:
             control.config(state="disabled")
         future = self.worker.submit(task)
+        if progress is not None:
+            bar = ttk.Progressbar(page, mode="indeterminate")
+            bar.pack(side="bottom", fill="x", padx=20)
+            bar.start()
 
         def poll():
             if page is not self.page:
                 return
+            if progress is not None:
+                total = None
+                try:
+                    while True:
+                        done, total = progress.get_nowait()
+                except Empty:
+                    pass
+                if total:
+                    bar.stop()
+                    bar.config(mode="determinate", maximum=total, value=done)
             if not future.done():
                 self.root.after(50, poll)
                 return
+            if progress is not None:
+                bar.destroy()
             for control in controls:
                 control.config(state="normal")
             try:
@@ -445,8 +462,10 @@ class Browser:
         window.destroy()
         url, token = self.url.get().strip(), self.session_token
         target = Path(filename)
-        self._run(lambda: download_resource(url, token, item["id"], target, ca_file=self.ca_file),
-                  lambda result: self.status.set(f"Saved {target}"), "Downloading…")
+        progress = SimpleQueue()
+        self._run(lambda: download_resource(url, token, item["id"], target, ca_file=self.ca_file,
+                                            progress=lambda done, total: progress.put((done, total))),
+                  lambda result: self.status.set(f"Saved {target}"), "Downloading…", progress=progress)
 
     def _logout(self):
         self.root.unbind("<BackSpace>")
