@@ -113,6 +113,7 @@ Resources imported before creator tracking have a null creator. Old application 
 | --- | --- |
 | `GET /health` | JSON service status |
 | `GET /v1/catalog` | Caller username and readable containers with effective rights and file metadata. |
+| `GET /v1/changes?since={revision}` | [Container changes](docs/programmer-guide.md#watch-container-changes) for the caller. Returns as soon as the caller's library changes. |
 | `GET /v1/transactions` | [Transaction history](docs/user-guide.md#review-the-transaction-log) with the administrator key as a bearer token. |
 | `GET /v1/containers/{container}/resources` | Lists visible `folders` and `resources` with each file's full `path`, `id` and UTC `last_modified` timestamp. |
 | `POST /v1/containers/{container}/resources` | Upload a multipart `file` with optional `folder` and `description` using a user bearer token. Returns 201 and the new resource ID. |

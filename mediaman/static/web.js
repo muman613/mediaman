@@ -1,3 +1,33 @@
+// Keep in-progress searches and uploads intact when the library changes.
+const library = document.querySelector("[data-revision]");
+async function checkLibrary() {
+  const revision = library.dataset.revision;
+  const started = performance.now();
+  try {
+    const response = await fetch("/changes?since=" + encodeURIComponent(revision));
+    if (response.status === 401) {
+      location.reload();
+      return;
+    }
+    if (response.ok && (await response.json()).revision !== revision) {
+      const search = document.querySelector(".toolbar input[type=search]");
+      if (document.querySelector("dialog[open]") || search.value !== search.defaultValue ||
+          document.activeElement.closest(".toolbar")) {
+        library.querySelector("[role=status]").hidden = false;
+      } else {
+        location.reload();
+      }
+      return;
+    }
+  } catch {
+    // Retry after a temporary connection failure.
+    setTimeout(checkLibrary, 1000);
+    return;
+  }
+  setTimeout(checkLibrary, Math.max(0, 250 - (performance.now() - started)));
+}
+if (library) checkLibrary();
+
 // Use the browser's time zone and the offset in effect when the file was modified.
 const fileTimes = document.querySelectorAll(".card-foot time, .details time");
 if (fileTimes.length) {
